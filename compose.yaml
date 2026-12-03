@@ -1,0 +1,38 @@
+services:
+  mcp:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file:
+      - path: ${MCP_ENV_FILE:-.env}
+        required: false
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8080"
+      MCP_PUBLIC_URL: http://127.0.0.1:8080
+      PLEX_AUTH_FILE: /var/lib/mcp/plexamp/auth.json
+      PLEX_CLIENT_ID: ${PLEX_CLIENT_ID:-mcp-servers-${COMPUTERNAME:-docker}}
+      PLEX_TIMEZONE: ${PLEX_TIMEZONE:-UTC}
+      YOUTUBE_DOWNLOAD_DIR: /downloads
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - type: bind
+        source: ${MCP_PLEX_AUTH_DIR:-${USERPROFILE:-.}/.plexamp-mcp}
+        target: /var/lib/mcp/plexamp
+      - type: bind
+        source: ${MCP_DOWNLOAD_DIR:-./downloads}
+        target: /downloads
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2).close()
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: local

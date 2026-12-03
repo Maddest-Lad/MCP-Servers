@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from zoneinfo import ZoneInfo
 
 from src.plexamp import auth, server, stats
 from src.plexamp.helpers import PlexError

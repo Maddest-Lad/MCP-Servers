@@ -215,6 +215,9 @@ def build_app(names: list[str] | None = None) -> Starlette:
             await PlainTextResponse("Invalid Origin header", 403)(scope, receive, send)
             return
         path = scope["path"].rstrip("/") or "/"
+        if path == "/healthz" and scope.get("method") in {"GET", "HEAD"}:
+            await PlainTextResponse("OK")(scope, receive, send)
+            return
         app = owners.get(path)
         if app is None:
             app = PlainTextResponse("Not Found", status_code=404)
@@ -264,7 +267,11 @@ def main() -> None:
     for name in server_names():
         logger.info("serving %s", server_url(name))
     uvicorn.run(
-        app, host=MCP_HOST, port=MCP_PORT, timeout_graceful_shutdown=SHUTDOWN_GRACE
+        app,
+        host=MCP_HOST,
+        port=MCP_PORT,
+        workers=1,
+        timeout_graceful_shutdown=SHUTDOWN_GRACE,
     )
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,9 @@ logger = logging.getLogger(__name__)
 
 # ---------- filesystem / threading helpers ----------
 
-DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
+DEFAULT_DOWNLOAD_DIR = Path(
+    os.getenv("YOUTUBE_DOWNLOAD_DIR") or Path.home() / "Downloads"
+)
 
 
 def ensure_dir(path: str | None) -> Path:

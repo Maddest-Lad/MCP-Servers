@@ -128,8 +128,6 @@ async def get_info(
         "noprogress": True,
         "cookiefile": cookiefile,
         "logger": logger,
-        # Try multiple player clients (can help with some age-gated/region quirks)
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
     }
 
     def extract():
@@ -174,8 +172,6 @@ async def download_audio_flac(
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}],
         "cookiefile": cookiefile,
         "logger": logger,
-        # Helps with some edge cases
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
     }
 
     # 1) Extract formats first (no download)

@@ -94,6 +94,13 @@ def test_hub_routes_each_server():
         assert client.get("/mcp/nope").status_code == 404
 
 
+def test_health_check_uses_the_hub_without_upstream_access():
+    with hub_client() as client:
+        response = client.get("/healthz")
+        assert response.status_code == 200
+        assert response.text == "OK"
+
+
 @pytest.mark.parametrize("path", ["/mcp/web", "/register", "/token", "/revoke"])
 def test_hub_rejects_oversized_request_bodies(path):
     body = b" " * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1)
