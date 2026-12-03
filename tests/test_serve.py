@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from starlette.testclient import TestClient
 
 from src import serve
@@ -91,6 +92,13 @@ def test_hub_routes_each_server():
         assert meta["authorization_endpoint"] == f"{serve.BASE_URL}/authorize"
 
         assert client.get("/mcp/nope").status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/mcp/web", "/register", "/token", "/revoke"])
+def test_hub_rejects_oversized_request_bodies(path):
+    body = b" " * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1)
+    with hub_client() as client:
+        assert client.post(path, content=body, headers=HEADERS).status_code == 413
 
 
 def test_hub_is_stateless_and_logs_rejections(caplog):
