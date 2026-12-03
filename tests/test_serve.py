@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 
+import pytest
 from starlette.testclient import TestClient
 
 from src import serve
@@ -20,9 +24,60 @@ INIT = {
 HEADERS = {"Accept": "application/json, text/event-stream"}
 
 
+def hub_client(names=None):
+    return TestClient(serve.build_app(names), base_url=serve.BASE_URL)
+
+
+def test_container_bind_uses_public_oauth_origin():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from starlette.testclient import TestClient
+from src import serve
+
+assert serve.MCP_HOST == "0.0.0.0"
+assert serve.MCP_PORT == 8080
+assert serve.server_url("plexamp") == "http://127.0.0.1:8181/mcp/plexamp"
+with TestClient(serve.build_app(), base_url=serve.BASE_URL) as client:
+    meta = client.get("/.well-known/oauth-authorization-server").json()
+    assert meta["authorization_endpoint"] == "http://127.0.0.1:8181/authorize"
+    assert serve.load_server("plexamp").auth.callback_url == "http://127.0.0.1:8181/plex/callback"
+""",
+        ],
+        env=os.environ
+        | {
+            "MCP_HOST": "0.0.0.0",
+            "MCP_PORT": "8080",
+            "MCP_PUBLIC_URL": "http://127.0.0.1:8181",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert serve.public_origin("::", 8080, None) == "http://127.0.0.1:8080"
+
+
+@pytest.mark.parametrize(
+    "path", ["/mcp/web", "/.well-known/oauth-authorization-server"]
+)
+def test_hub_checks_host_and_origin(path):
+    with hub_client() as client:
+        assert client.get(path, headers={"Host": "other.invalid"}).status_code == 421
+        assert (
+            client.get(path, headers={"Origin": "https://other.invalid"}).status_code
+            == 403
+        )
+        expected = 405 if path == "/mcp/web" else 200
+        assert (
+            client.get(path, headers={"Origin": serve.BASE_URL}).status_code == expected
+        )
+
+
 def test_hub_routes_each_server():
     assert {"web", "youtube", "plexamp"} <= set(serve.server_names())
-    with TestClient(serve.build_app()) as client:
+    with hub_client() as client:
         for name in ("web", "youtube"):
             resp = client.post(f"/mcp/{name}", json=INIT, headers=HEADERS)
             assert resp.status_code == 200, name
@@ -42,7 +97,7 @@ def test_hub_is_stateless_and_logs_rejections(caplog):
     """No session ids, so requests after a restart still work; rejected
     requests log why."""
     call = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
-    with TestClient(serve.build_app(["web"])) as client:
+    with hub_client(["web"]) as client:
         resp = client.post("/mcp/web", json=INIT, headers=HEADERS)
         assert "mcp-session-id" not in resp.headers
         stale = HEADERS | {"mcp-session-id": "from-before-restart"}
@@ -57,7 +112,7 @@ def test_hub_is_stateless_and_logs_rejections(caplog):
 def test_event_stream_is_refused_so_shutdown_is_not_blocked():
     """Stateless servers have nothing to push; a held-open GET stream would
     make Ctrl+C wait forever."""
-    with TestClient(serve.build_app(["web"])) as client:
+    with hub_client(["web"]) as client:
         resp = client.get("/mcp/web", headers={"Accept": "text/event-stream"})
         assert resp.status_code == 405 and "POST" in resp.headers["allow"]
         assert client.post("/mcp/web", json=INIT, headers=HEADERS).status_code == 200
@@ -74,7 +129,7 @@ def test_unknown_arguments_list_the_valid_ones():
             "arguments": {"query": "x", "exclude_ids": ["1"]},
         },
     }
-    with TestClient(serve.build_app(["web"])) as client:
+    with hub_client(["web"]) as client:
         client.post("/mcp/web", json=INIT, headers=HEADERS)
         resp = client.post("/mcp/web", json=call, headers=HEADERS)
     assert '"isError":true' in resp.text

@@ -24,12 +24,14 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 from dotenv import load_dotenv
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -38,7 +40,38 @@ load_dotenv()
 
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8080"))
-BASE_URL = f"http://{MCP_HOST}:{MCP_PORT}"
+
+
+def public_origin(host: str, port: int, configured: str | None) -> str:
+    if host in {"0.0.0.0", "::"}:
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    error = (
+        "MCP_PUBLIC_URL must be an HTTP(S) origin, for example http://127.0.0.1:8080"
+    )
+    try:
+        url = urlsplit(configured or f"http://{host}:{port}")
+        default_port = {"http": 80, "https": 443}[url.scheme]
+        name, public_port = url.hostname, url.port
+    except (KeyError, ValueError) as exc:
+        raise ValueError(error) from exc
+    if (
+        not name
+        or any(c.isspace() for c in url.netloc)
+        or url.username is not None
+        or url.path not in {"", "/"}
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError(error)
+    authority = f"[{name}]" if ":" in name else name
+    if public_port is not None and public_port != default_port:
+        authority = f"{authority}:{public_port}"
+    return f"{url.scheme}://{authority}"
+
+
+BASE_URL = public_origin(MCP_HOST, MCP_PORT, os.getenv("MCP_PUBLIC_URL"))
 
 SRC = Path(__file__).parent
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
@@ -166,8 +199,21 @@ def build_app(names: list[str] | None = None) -> Starlette:
         status_code=405,
         headers={"Allow": "POST, DELETE"},
     )
+    authority = urlsplit(BASE_URL).netloc
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        origins = headers.getlist("origin")
+        if len(hosts) != 1 or hosts[0].lower() != authority:
+            await PlainTextResponse("Invalid Host header", 421)(scope, receive, send)
+            return
+        if origins and origins != [BASE_URL]:
+            await PlainTextResponse("Invalid Origin header", 403)(scope, receive, send)
+            return
         path = scope["path"].rstrip("/") or "/"
         app = owners.get(path)
         if app is None:
