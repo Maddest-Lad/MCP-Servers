@@ -8,7 +8,7 @@ from urllib.parse import unquote
 import httpx
 import pytest
 
-from src.plexamp import server
+from src.plexamp import helpers, server
 from src.plexamp.helpers import PlexClient, PlexError
 
 PLAYER = "10.0.0.5"
@@ -41,7 +41,7 @@ class FakePlex:
             ("GET", "/library/sections"): mc(
                 Directory=[
                     {"key": "1", "type": "artist", "title": "Music"},
-                    {"key": "2", "type": "artist", "title": "Classical"},
+                    {"key": "2", "type": "artist", "title": "Classical", "uuid": "c-1"},
                     {"key": "3", "type": "movie", "title": "Movies"},
                 ]
             ),
@@ -75,6 +75,7 @@ def fake(monkeypatch):
         "http://pms.local:32400", "tok", transport=httpx.MockTransport(fake)
     )
     monkeypatch.setattr(server, "plex", client)
+    monkeypatch.setattr(helpers, "PLEX_MUSIC_SECTIONS", set())  # ignore .env
 
     async def no_sleep(_):
         return None
@@ -134,6 +135,25 @@ async def test_multiple_music_libraries(fake):
     last = fake.calls[-1]
     assert last.headers["X-Plex-Container-Start"] == "10"
     assert last.headers["X-Plex-Token"] == "tok" and "X-Plex-Token" not in str(last.url)
+
+
+async def test_allowed_sections_match_id_uuid_or_name(fake, monkeypatch):
+    for allowed in ({"music"}, {"1"}):
+        monkeypatch.setattr(helpers, "PLEX_MUSIC_SECTIONS", allowed)
+        server.plex._sections = None
+        assert await server.plex.section_ids() == ["1"]
+
+    monkeypatch.setattr(helpers, "PLEX_MUSIC_SECTIONS", {"c-1", "music"})
+    server.plex._sections = None
+    assert await server.plex.section_ids() == ["1", "2"]
+
+    monkeypatch.setattr(helpers, "PLEX_MUSIC_SECTIONS", {"jazz"})
+    server.plex._sections = None
+    body = await expect("bad_config", server.music_browse.fn())
+    assert [s["title"] for s in body["details"]["music_sections"]] == [
+        "Music",
+        "Classical",
+    ]
 
 
 async def test_non_music_item_is_rejected(fake):

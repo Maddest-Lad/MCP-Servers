@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from typing import Any, Literal
 
 from fastmcp import FastMCP
@@ -10,11 +9,9 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from src.plexamp import players
+from src.plexamp.auth import PlexOAuthProvider
 from src.plexamp.helpers import (
     MUSIC_TYPES,
-    PLEXAMP_HOST,
-    PLEXAMP_PORT,
-    PLEXAMP_TRANSPORT,
     TYPE_IDS,
     PlexClient,
     PlexError,
@@ -31,16 +28,19 @@ from src.plexamp.helpers import (
     search,
     stations_in,
 )
+from src.serve import BASE_URL
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
-mcp = FastMCP("plexamp")
+# Clients sign in to Plex via OAuth (/mcp -> Authenticate); see auth.py.
+mcp = FastMCP("plexamp", auth=PlexOAuthProvider(BASE_URL))
 plex = PlexClient()
 
-BASE_URL = f"http://{PLEXAMP_HOST}:{PLEXAMP_PORT}"
-# Client config emitted by generate_mcp_configs.py (HTTP + OAuth, not stdio).
-MCP_CONFIG = {"type": "http", "url": f"{BASE_URL}/mcp"}
+# Tool annotations (MCP hints): drive client approval defaults, see src/serve.py.
+READ = {"readOnlyHint": True, "openWorldHint": False}
+WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
 
 MusicType = Literal["artist", "album", "track"]
 Action = Literal[
@@ -74,7 +74,7 @@ async def _play_or_queue(queue: dict, player: dict | None) -> dict:
 # ---------- Find and inspect ----------
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_search(
     query: str,
     types: list[MusicType] | None = None,
@@ -86,7 +86,7 @@ async def music_search(
     return await search(plex, query, types or list(TYPE_IDS), section_id, limit)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_browse(
     type: MusicType = "album",
     section_id: str | None = None,
@@ -113,7 +113,7 @@ async def music_browse(
     return page(items, data, start, limit)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_item(
     id: str | None = None,
     title: str | None = None,
@@ -135,7 +135,7 @@ async def music_get_item(
     return out
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_track_files(
     id: str | None = None,
     title: str | None = None,
@@ -174,7 +174,7 @@ async def music_get_track_files(
     return {"files": files, "track_count": total, "truncated": len(tracks) < total}
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_recent(
     type: MusicType = "album", section_id: str | None = None, limit: int = 20
 ) -> dict[str, Any]:
@@ -205,7 +205,7 @@ async def music_get_recent(
     return {"items": [item_summary(m) | {"added_at": m.get("addedAt")} for m in items]}
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_hubs(
     section_id: str | None = None, per_hub: int = 10
 ) -> dict[str, Any]:
@@ -241,7 +241,7 @@ async def music_get_hubs(
 # ---------- Discover and play ----------
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_list_stations(
     section_id: str | None = None, seed_id: str | None = None
 ) -> dict[str, Any]:
@@ -267,7 +267,7 @@ async def music_list_stations(
     return {"stations": stations, "available": bool(stations)}
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_start_radio(
     station_key: str | None = None,
     seed_id: str | None = None,
@@ -290,7 +290,7 @@ async def music_start_radio(
     return await _play_or_queue(queue, player)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_similar_tracks(
     id: str | None = None,
     title: str | None = None,
@@ -323,7 +323,7 @@ async def music_similar_tracks(
     return {"items": items}
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_sonic_adventure(
     start_id: str,
     end_id: str,
@@ -399,7 +399,7 @@ async def _smart_uri(smart: dict) -> str:
     )
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_list_playlists(
     smart: bool | None = None, start: int = 0, limit: int = 50
 ) -> dict[str, Any]:
@@ -415,7 +415,7 @@ async def music_list_playlists(
     return page([item_summary(m) for m in data.get("Metadata", [])], data, start, limit)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_playlist(
     id: str, start: int = 0, limit: int = 50
 ) -> dict[str, Any]:
@@ -424,7 +424,7 @@ async def music_get_playlist(
     return await _playlist_view(id, start, limit)
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_create_playlist(
     title: str,
     track_ids: list[str] | None = None,
@@ -451,7 +451,7 @@ async def music_create_playlist(
     return await _playlist_view(str(created["ratingKey"]))
 
 
-@mcp.tool
+@mcp.tool(annotations=DESTRUCTIVE)
 async def music_update_playlist(
     id: str,
     title: str | None = None,
@@ -474,7 +474,7 @@ async def music_update_playlist(
     return await _playlist_view(id)
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_add_playlist_tracks(id: str, track_ids: list[str]) -> dict[str, Any]:
     """Append tracks (or albums/artists) to a regular audio playlist."""
     if (await plex.playlist(id)).get("smart"):
@@ -493,7 +493,7 @@ async def _playlist_item_ids(playlist_id: str) -> set[str]:
     return {str(m.get("playlistItemID")) for m in data.get("Metadata", [])}
 
 
-@mcp.tool
+@mcp.tool(annotations=DESTRUCTIVE)
 async def music_remove_playlist_items(
     id: str, playlist_item_ids: list[str]
 ) -> dict[str, Any]:
@@ -510,7 +510,7 @@ async def music_remove_playlist_items(
     return await _playlist_view(id)
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_move_playlist_item(
     id: str, playlist_item_id: str, after_playlist_item_id: str | None = None
 ) -> dict[str, Any]:
@@ -532,7 +532,7 @@ async def music_move_playlist_item(
     return await _playlist_view(id)
 
 
-@mcp.tool
+@mcp.tool(annotations=DESTRUCTIVE)
 async def music_delete_playlist(id: str, confirm: bool = False) -> dict[str, Any]:
     """Delete an audio playlist. Requires confirm=true."""
     pl = await plex.playlist(id)
@@ -569,7 +569,7 @@ async def _after_queue_edit(queue_id: str, player: dict | None) -> dict:
     return queue_summary(await get_queue(plex, queue_id))
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_play(
     player_id: str,
     ids: list[str] | None = None,
@@ -613,7 +613,7 @@ async def music_play(
     return await _play_or_queue(queue, player)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_get_queue(
     play_queue_id: str | None = None, player_id: str | None = None, window: int = 50
 ) -> dict[str, Any]:
@@ -623,7 +623,7 @@ async def music_get_queue(
     return queue_summary(await get_queue(plex, queue_id, window))
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_queue_items(
     ids: list[str],
     play_queue_id: str | None = None,
@@ -643,7 +643,7 @@ async def music_queue_items(
     return await _after_queue_edit(queue_id, player)
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_move_queue_item(
     play_queue_item_id: str,
     after_item_id: str | None = None,
@@ -662,7 +662,7 @@ async def music_move_queue_item(
     return await _after_queue_edit(queue_id, player)
 
 
-@mcp.tool
+@mcp.tool(annotations=DESTRUCTIVE)
 async def music_remove_queue_item(
     play_queue_item_id: str,
     play_queue_id: str | None = None,
@@ -676,14 +676,14 @@ async def music_remove_queue_item(
     return await _after_queue_edit(queue_id, player)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_list_players(probe: bool = True) -> dict[str, Any]:
     """Players known to PMS (/clients, music sessions) plus PLEXAMP_PLAYERS,
     with reachability and whether they accept playback commands."""
     return {"players": await players.discover(plex, probe)}
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def music_now_playing(player_id: str | None = None) -> dict[str, Any]:
     """What is playing: music sessions on the server, plus the live timeline
     of player_id when it is reachable."""
@@ -707,7 +707,7 @@ async def music_now_playing(player_id: str | None = None) -> dict[str, Any]:
     return out
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def music_control_player(
     player_id: str, action: Action, value: float | str | None = None
 ) -> dict[str, Any]:
@@ -736,19 +736,3 @@ async def plex_callback(request: Request) -> Response:
     if response.status_code == 302:
         plex.reset()  # new account/server: rediscover on next request
     return response
-
-
-def main() -> None:
-    """Serve over HTTP with Plex sign-in (default), or `--stdio` using env PLEX_TOKEN."""
-    if "--stdio" in sys.argv or PLEXAMP_TRANSPORT == "stdio":
-        mcp.run()
-        return
-    from src.plexamp.auth import AUTH_FILE, PlexOAuthProvider
-
-    mcp.auth = PlexOAuthProvider(BASE_URL)
-    logger.info("plexamp MCP server on %s/mcp (credentials: %s)", BASE_URL, AUTH_FILE)
-    mcp.run(transport="http", host=PLEXAMP_HOST, port=PLEXAMP_PORT)
-
-
-if __name__ == "__main__":
-    main()

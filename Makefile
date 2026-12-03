@@ -1,32 +1,24 @@
-# Extranet MCP Server Makefile
+.PHONY: help dev run config test fix
 
-.PHONY: help install dev-install run run-http fix config
-
-# Default target
 help:
-	@echo "Available commands:"
-	@echo "  install      - Install production dependencies"
-	@echo "  dev-install  - Install all dependencies"
-	@echo "  run          - Run server (STDIO transport)"
-	@echo "  run-http     - Run server (HTTP on port 8000)"
-	@echo "  fix          - Format code with black and ruff"
-	@echo "  config       - Generate MCP client configuration"
+	@echo "dev     - install all dependencies"
+	@echo "run     - serve every MCP server at http://127.0.0.1:8080/mcp/<name>"
+	@echo "config  - write configs/mcp_config.json and print claude mcp add commands"
+	@echo "test    - run tests"
+	@echo "fix     - format with black and ruff"
 
-# Setup
-install:
-	uv sync --no-dev
-
-# Development
 dev:
 	uv sync --all-extras
 
-fix: dev
-	uv run black .
-	uv run ruff check --fix . --unsafe-fixes
-
 run:
-	uv run src/web/server.py
+	uv run -m src.serve
 
-# Generate Config Files
 config:
-	uv run python src/generate_mcp_configs.py
+	uv run -m src.serve config
+
+test:
+	uv run pytest -q
+
+fix:
+	uv run black src tests
+	uv run ruff check --fix src tests

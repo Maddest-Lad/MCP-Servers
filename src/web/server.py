@@ -34,8 +34,12 @@ HttpMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH"]
 # Create the FastMCP server
 mcp = FastMCP("web")
 
+# Tool annotations (MCP hints): drive client approval defaults, see src/serve.py.
+READ = {"readOnlyHint": True, "openWorldHint": True}
+WRITE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True}
 
-@mcp.tool
+
+@mcp.tool(annotations=READ)
 async def search_web(query: str, max_results: int = 10) -> str:
     """
     Perform a web search based on your query (think a Google search) then returns the top search results.
@@ -66,7 +70,7 @@ async def search_web(query: str, max_results: int = 10) -> str:
     return "\n".join(formatted_results)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 @handle_web_request_errors
 async def visit_webpage(
     url: str,
@@ -115,7 +119,7 @@ async def visit_webpage(
     return truncate_content(content, max_length)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 @handle_web_request_errors
 async def extract_urls_from_webpage(
     url: str,
@@ -206,7 +210,7 @@ async def extract_urls_from_webpage(
     return json.dumps(result, indent=2)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 @handle_web_request_errors
 async def search_in_webpage(
     url: str,
@@ -292,7 +296,7 @@ async def search_in_webpage(
     return json.dumps(result, indent=2)
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def http_request(
     method: HttpMethod,
     url: str,
@@ -359,11 +363,3 @@ async def http_request(
         # Convert any exception to a more user-friendly format
         raise WebRequestError(f"HTTP request failed: {str(e)}")
 
-
-def main():
-    """Run the MCP server."""
-    mcp.run()
-
-
-if __name__ == "__main__":
-    main()

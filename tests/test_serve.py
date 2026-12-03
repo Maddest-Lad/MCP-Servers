@@ -1,0 +1,89 @@
+"""The hub serves every server at /mcp/<name> with per-server auth."""
+
+import asyncio
+import json
+
+from starlette.testclient import TestClient
+
+from src import serve
+
+INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"},
+    },
+}
+HEADERS = {"Accept": "application/json, text/event-stream"}
+
+
+def test_hub_routes_each_server():
+    assert {"web", "youtube", "plexamp"} <= set(serve.server_names())
+    with TestClient(serve.build_app()) as client:
+        for name in ("web", "youtube"):
+            resp = client.post(f"/mcp/{name}", json=INIT, headers=HEADERS)
+            assert resp.status_code == 200, name
+            assert f'"name":"{name}"' in resp.text
+
+        # plexamp requires OAuth; its discovery routes live at the root
+        resp = client.post("/mcp/plexamp", json=INIT, headers=HEADERS)
+        assert resp.status_code == 401
+        assert "oauth-protected-resource" in resp.headers["www-authenticate"]
+        meta = client.get("/.well-known/oauth-authorization-server").json()
+        assert meta["authorization_endpoint"] == f"{serve.BASE_URL}/authorize"
+
+        assert client.get("/mcp/nope").status_code == 404
+
+
+def test_hub_is_stateless_and_logs_rejections(caplog):
+    """No session ids, so requests after a restart still work; rejected
+    requests log why."""
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    with TestClient(serve.build_app(["web"])) as client:
+        resp = client.post("/mcp/web", json=INIT, headers=HEADERS)
+        assert "mcp-session-id" not in resp.headers
+        stale = HEADERS | {"mcp-session-id": "from-before-restart"}
+        resp = client.post("/mcp/web", json=call, headers=stale)
+        assert resp.status_code == 200 and "search_web" in resp.text
+
+        resp = client.post("/mcp/web", json=call, headers={"Accept": "text/plain"})
+        assert resp.status_code == 406
+    assert "POST /mcp/web -> 406: " in caplog.text
+
+
+def test_every_tool_declares_approval_hints():
+    for name in serve.server_names():
+        tools = asyncio.run(serve.load_server(name).get_tools())
+        for tool in tools.values():
+            hints = tool.annotations
+            assert hints and hints.readOnlyHint is not None, f"{name}.{tool.name}"
+            if not hints.readOnlyHint:
+                assert hints.destructiveHint is not None, f"{name}.{tool.name}"
+
+
+def test_permissions_merge_into_claude_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "model": "opus",
+                "permissions": {
+                    "allow": ["Bash(git status)", "mcp__web__stale_tool"],
+                    "deny": ["mcp__plexamp__music_play"],
+                },
+            }
+        )
+    )
+    serve.write_permissions(["plexamp", "web"], path)
+    settings = json.loads(path.read_text())
+    allow, ask = settings["permissions"]["allow"], settings["permissions"]["ask"]
+
+    assert settings["model"] == "opus"
+    assert settings["permissions"]["deny"] == ["mcp__plexamp__music_play"]
+    assert "Bash(git status)" in allow and "mcp__web__stale_tool" not in allow
+    assert {"mcp__plexamp__music_search", "mcp__web__search_web"} <= set(allow)
+    assert {"mcp__plexamp__music_delete_playlist", "mcp__web__http_request"} <= set(ask)
+    assert "mcp__plexamp__music_create_playlist" not in allow + ask  # default prompt

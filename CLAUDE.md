@@ -1,55 +1,51 @@
 # CLAUDE.md
 
-A collection of Python FastMCP servers. Each server is self-contained in `src/<name>/`.
+A collection of Python FastMCP servers. One process (`src/serve.py`) serves all of them over HTTP at `http://127.0.0.1:8080/mcp/<name>`.
 
 ## Layout
 
 ```
+src/serve.py                # hub: discovers src/*/server.py, serves each at /mcp/<name>; `config` subcommand
 src/<name>/__init__.py      # empty
-src/<name>/server.py        # mcp = FastMCP("<name>"), @mcp.tool functions, main()
+src/<name>/server.py        # mcp = FastMCP("<name>") + @mcp.tool functions (no main)
 src/<name>/helpers.py       # everything that isn't a tool: config, clients, parsing
 src/<name>/<topic>.py       # optional split when helpers mixes unrelated concerns (e.g. plexamp/players.py)
-src/generate_mcp_configs.py # auto-discovers src/*/server.py -> configs/mcp_config.json (gitignored)
-tests/<name>/test_*.py      # pytest, asyncio_mode=auto
-docs/                       # longer specs (e.g. plexamp-mcp-spec.md)
+tests/<name>/test_*.py      # pytest, asyncio_mode=auto; tests/test_serve.py covers the hub
+docs/                       # longer specs (gitignored)
 ```
 
-Servers are run as modules from the repo root (`uv run -m src.<name>.server`), so imports are absolute: `from src.<name>.helpers import ...`.
+Run from the repo root (`make run` = `uv run -m src.serve`), so imports are absolute: `from src.<name>.helpers import ...`.
 
 ## Adding a server
 
-1. Copy the shape of `src/youtube/server.py`:
+1. Create `src/<name>/server.py`. The hub picks it up automatically and serves it at `/mcp/<name>`:
    ```python
    mcp = FastMCP("<name>")
 
-   @mcp.tool
+   READ = {"readOnlyHint": True, "openWorldHint": False}
+
+   @mcp.tool(annotations=READ)
    async def do_thing(arg: str, limit: int = 20) -> dict[str, Any]:
        """First line is what the model sees; explain args/ids the model must pass."""
-
-   def main() -> None:
-       mcp.run()
-
-   if __name__ == "__main__":
-       main()
    ```
-2. Add `<name>-mcp = "src.<name>.server:main"` under `[project.scripts]` in `pyproject.toml`, and add any dependencies there (`uv lock` afterwards).
-3. If it needs config, read it with `os.getenv` at module top in `helpers.py` (plexamp calls `load_dotenv()`), and add the variables to `.env.template`.
-4. Run `make config`, add a row to the README table, and write tests.
+2. Add dependencies to `pyproject.toml` (`uv lock` afterwards).
+3. If it needs config, read it with `os.getenv` at module top in `helpers.py` (the hub loads `.env` first), and add the variables to `.env.template`.
+4. Add a row to the README table, write tests, and run `make config` to get the `claude mcp add` line.
 
-## Servers that need a user login (HTTP + OAuth)
+## Servers that need a user login (OAuth)
 
-Stdio servers can't show "Authenticate" in a client's `/mcp` menu; only HTTP servers can. `src/plexamp` is the template for this:
-- `auth.py` subclasses `fastmcp.server.auth.OAuthProvider`. FastMCP then serves discovery metadata, `/register`, `/authorize`, `/token`, and the bearer check on `/mcp`. `authorize()` redirects to the upstream login page, and a `@mcp.custom_route` callback finishes it and redirects back with a code.
-- Store upstream credentials outside the repo (`~/.<name>-mcp/`) and persist issued MCP tokens as hashes so restarts don't force re-auth.
-- In `main()`, set `mcp.auth = Provider(base_url)` and call `mcp.run(transport="http", host=..., port=...)`. Keep a `--stdio` path that uses env credentials.
-- Define `MCP_CONFIG = {"type": "http", "url": ".../mcp"}` in `server.py`; `generate_mcp_configs.py` emits it instead of a uv command.
-- HTTP servers must already be running; the client won't launch them.
+`src/plexamp` is the template:
+- `auth.py` subclasses `fastmcp.server.auth.OAuthProvider`. Pass it at construction: `FastMCP("<name>", auth=Provider(BASE_URL))`, with `BASE_URL` from `src.serve`. FastMCP then adds the discovery metadata, `/register`, `/authorize`, `/token`, and the bearer check on the server's endpoint.
+- `authorize()` redirects to the upstream login page, and a `@mcp.custom_route` callback finishes it and redirects back with a code.
+- Store upstream credentials outside the repo (`~/.<name>-mcp/`), and persist issued MCP tokens as hashes so restarts don't force re-auth.
+- The hub routes by exact path, and OAuth routes sit at the root (`/authorize`, `/.well-known/...`). Two servers can't own the same path, and `build_app` raises if they do. So only **one** server can currently run its own OAuth provider.
 
 ## Conventions
 
 - **Tools are thin.** Validation, HTTP, and normalization belong in helpers. Tools compose helpers and return plain `dict`s (no model classes).
 - **Async everywhere.** Use `httpx.AsyncClient` for HTTP. Wrap blocking libraries (yt-dlp, mutagen) with `to_thread` (see `src/youtube/helpers.py`).
-- **Never write to stdout.** It is the MCP stdio transport. Log with `logging`, and wrap noisy libraries in `silence_stdio()`.
+- **Every tool declares annotations** (`READ` / `WRITE` / `DESTRUCTIVE` dicts at the top of each `server.py`); `tests/test_serve.py` enforces it. `make config` turns them into Claude Code permission rules in `~/.claude/settings.json`: `readOnlyHint` tools are always allowed, `destructiveHint` tools always ask, and the rest use the normal prompt. It only rewrites `mcp__<server>__` rules. Claude Desktop reads the same hints.
+- **No import side effects** in `server.py` (no network, no `run()`). The hub and tests import every server.
 - **Errors.** Raise `fastmcp.exceptions.ToolError` (or a subclass). `src/plexamp/helpers.py:PlexError` gives a stable JSON `{code, message, details}` the model can act on. Prefer a coded error with candidates over guessing (e.g. `ambiguous`).
 - **Model-friendly output.** Return compact summaries with stable ids. Paginate lists with `start`/`limit` (capped) and return `total`/`truncated`. Write tools return the re-read post-state. Destructive tools require `confirm=True`.
 - Style: black + ruff (line length 88), type hints with `X | None`, and `from __future__ import annotations`.
@@ -58,13 +54,13 @@ Stdio servers can't show "Authenticate" in a client's `/mcp` menu; only HTTP ser
 
 - Call a tool's function directly: `await server.<tool>.fn(...)`.
 - Fake HTTP with `httpx.MockTransport`. Inject the transport into the server's client and `monkeypatch` the module-level instance (see the `FakePlex` fixture in `tests/plexamp/test_server.py`).
-- `uv run pytest -q`; `uv run ruff check src tests && uv run black --check src tests`.
-- For manual end-to-end checks, use `uv run fastmcp dev src/<name>/server.py` (MCP Inspector).
+- Test the hub end-to-end with `starlette.testclient.TestClient(serve.build_app())` (see `tests/test_serve.py`).
+- `make test`; `make fix`. For manual checks of one server: `uv run fastmcp dev src/<name>/server.py`.
 
 ## Gotchas
 
+- Claude Desktop needs stdio entries; `make config` emits `npx -y mcp-remote <url>` bridges. Claude Code uses the HTTP URLs directly.
 - Windows dev box: use the Bash tool with `.venv/Scripts/python`, or use `uv run`.
 - Don't add an `__init__.py` at the repo root. It makes pytest import the root as a package and breaks collection.
-- `configs/` and `.env` are gitignored; `.env.template` is committed.
+- `configs/` (generated by `make config`), `docs/` and `.env` are gitignored; `.env.template` is committed.
 - plexamp credentials live in `~/.plexamp-mcp/auth.json` (override with `PLEX_AUTH_FILE`). Tests point `auth.AUTH_FILE` at `tmp_path`.
-- Modules in `src/*/server.py` get imported by `generate_mcp_configs.py`, so keep them free of side effects at import (no network, no `run()`).

@@ -23,15 +23,15 @@ PLEX_CLIENT_ID = os.getenv("PLEX_CLIENT_ID") or str(
     uuid.uuid5(uuid.NAMESPACE_DNS, f"plexamp-mcp.{platform.node()}")
 )
 PLEX_TIMEOUT = float(os.getenv("PLEX_TIMEOUT", "15"))
+# Music libraries to allow, each by section id, uuid or name (case-insensitive).
 PLEX_MUSIC_SECTIONS = {
-    s.strip() for s in os.getenv("PLEX_MUSIC_SECTIONS", "").split(",") if s.strip()
+    s.strip().casefold()
+    for s in os.getenv("PLEX_MUSIC_SECTIONS", "").split(",")
+    if s.strip()
 }
 PLEXAMP_PLAYERS = [
     p.strip() for p in os.getenv("PLEXAMP_PLAYERS", "").split(",") if p.strip()
 ]
-PLEXAMP_HOST = os.getenv("PLEXAMP_HOST", "127.0.0.1")
-PLEXAMP_PORT = int(os.getenv("PLEXAMP_PORT", "8765"))
-PLEXAMP_TRANSPORT = os.getenv("PLEXAMP_TRANSPORT", "http")
 
 MAX_LIMIT = 200
 TYPE_IDS = {"artist": 8, "album": 9, "track": 10}
@@ -63,6 +63,14 @@ def plex_headers(token: str | None = None) -> dict[str, str]:
     if token:
         headers["X-Plex-Token"] = token
     return headers
+
+
+def section_allowed(section: dict) -> bool:
+    """True when PLEX_MUSIC_SECTIONS is unset or names this section."""
+    if not PLEX_MUSIC_SECTIONS:
+        return True
+    names = (section["id"], section.get("uuid"), section.get("title"))
+    return any(n and n.casefold() in PLEX_MUSIC_SECTIONS for n in names)
 
 
 def clamp(limit: int, maximum: int = MAX_LIMIT) -> int:
@@ -186,12 +194,20 @@ class PlexClient:
     async def music_sections(self) -> list[dict]:
         if self._sections is None:
             data = await self.request("GET", "/library/sections")
-            self._sections = [
+            music = [
                 {"id": str(d["key"]), "title": d.get("title"), "uuid": d.get("uuid")}
                 for d in data.get("Directory", [])
                 if d.get("type") == "artist"
-                and (not PLEX_MUSIC_SECTIONS or str(d["key"]) in PLEX_MUSIC_SECTIONS)
             ]
+            allowed = [s for s in music if section_allowed(s)]
+            if music and not allowed:
+                raise PlexError(
+                    "bad_config",
+                    "PLEX_MUSIC_SECTIONS matches none of this server's music "
+                    "libraries; set it to a section id, uuid or name below, or clear it",
+                    music_sections=music,
+                )
+            self._sections = allowed
         return self._sections
 
     async def section_ids(self) -> list[str]:

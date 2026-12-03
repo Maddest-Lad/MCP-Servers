@@ -25,6 +25,10 @@ logging.basicConfig(level=logging.INFO)
 
 mcp = FastMCP("youtube")
 
+# Tool annotations (MCP hints): drive client approval defaults, see src/serve.py.
+READ = {"readOnlyHint": True, "openWorldHint": True}
+WRITE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}
+
 DEFAULT_FILENAME_TEMPLATE = "%(title)s.%(ext)s"
 
 
@@ -109,7 +113,7 @@ def _pick_best_audio_format(
 # ---------- Tools ----------
 
 
-@mcp.tool
+@mcp.tool(annotations=READ)
 async def get_info(
     url: str,
     include_formats: bool = False,
@@ -145,7 +149,7 @@ async def get_info(
     return out
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def download_audio_flac(
     url: str,
     output_dir: str | None = None,
@@ -286,7 +290,7 @@ async def download_audio_flac(
     }
 
 
-@mcp.tool
+@mcp.tool(annotations=WRITE)
 async def set_metadata(
     file_path: str,
     title: str | None = None,
@@ -311,11 +315,3 @@ async def set_metadata(
         cover_image_path,
     )
 
-
-def main() -> None:
-    logger.info("youtube MCP server starting")
-    mcp.run()
-
-
-if __name__ == "__main__":
-    main()
