@@ -34,6 +34,19 @@ PLEXAMP_PLAYERS = [
 ]
 
 MAX_LIMIT = 200
+METADATA_CHUNK = 100  # rating keys per batched /library/metadata/{a,b,c} request
+METADATA_CONCURRENCY = 4
+CACHED_FIELDS = (
+    "ratingKey",
+    "type",
+    "title",
+    "originalTitle",
+    "parentTitle",
+    "grandparentTitle",
+    "duration",
+    "librarySectionID",
+    "Genre",
+)
 TYPE_IDS = {"artist": 8, "album": 9, "track": 10}
 MUSIC_TYPES = {"artist", "album", "track"}
 LIBRARY_PROVIDER = "com.plexapp.plugins.library"
@@ -110,6 +123,9 @@ class PlexClient:
         self._machine_id: str | None = None
         self._sections: list[dict] | None = None
         self._meta: dict[tuple[str, str], dict] = {}
+        self._accounts: list[dict] | None = None
+        self._devices: dict[str, dict] | None = None
+        self._items: dict[str, dict] = {}  # batched metadata cache (see metadata_many)
 
     def reset(self) -> None:
         """Forget the current server/token (e.g. after a new sign-in)."""
@@ -158,7 +174,9 @@ class PlexClient:
         if not resp.content.strip():
             return {}
         try:
-            data = resp.json()
+            # PMS can emit invalid UTF-8 (e.g. mis-encoded tags kept in play
+            # history); strict decoding would fail the whole page.
+            data = json.loads(resp.content.decode("utf-8", errors="replace"))
         except ValueError:
             return {}
         return data.get("MediaContainer", data) if isinstance(data, dict) else {}
@@ -252,8 +270,79 @@ class PlexClient:
             )
         return item
 
+    async def metadata_many(
+        self, rating_keys: Iterable[str], cache: bool = False
+    ) -> dict[str, dict]:
+        """Fetch many items in batched requests; missing (deleted) keys are
+        simply absent. With cache=True, results are kept for later calls."""
+        keys = list(dict.fromkeys(str(k) for k in rating_keys))
+        found = {k: self._items[k] for k in keys if cache and k in self._items}
+        todo = [k for k in keys if k not in found]
+        limit = asyncio.Semaphore(METADATA_CONCURRENCY)
+
+        async def fetch(chunk: list[str]) -> list[dict]:
+            async with limit:
+                path = f"/library/metadata/{','.join(chunk)}"
+                try:
+                    return (await self.request("GET", path)).get("Metadata", [])
+                except PlexError as e:
+                    if e.code != "not_found":
+                        raise
+                    return []
+
+        chunks = [
+            todo[i : i + METADATA_CHUNK] for i in range(0, len(todo), METADATA_CHUNK)
+        ]
+        for items in await asyncio.gather(*(fetch(c) for c in chunks)):
+            for m in items:
+                key = str(m.get("ratingKey"))
+                found[key] = m
+                if cache:  # keep only what stats need, not media/parts
+                    self._items[key] = {k: m[k] for k in CACHED_FIELDS if k in m}
+        return found
+
     async def check_music(self, rating_keys: Iterable[str]) -> list[dict]:
-        return list(await asyncio.gather(*(self.metadata(k) for k in rating_keys)))
+        """Fetch items in one batch and enforce the music-only guard."""
+        keys = [str(k) for k in rating_keys]
+        found = await self.metadata_many(keys)
+        missing = [k for k in keys if k not in found]
+        if missing:
+            raise PlexError(
+                "not_found", f"No item with id {missing[0]}", missing=missing
+            )
+        allowed = set(await self.section_ids())
+        for k in keys:
+            item = found[k]
+            section = str(item.get("librarySectionID", ""))
+            if item.get("type") not in MUSIC_TYPES or (
+                section and section not in allowed
+            ):
+                raise PlexError(
+                    "not_music",
+                    f"Item {k} is a {item.get('type')}, not music in an allowed library",
+                )
+        return [found[k] for k in keys]
+
+    async def accounts(self) -> list[dict]:
+        """Server-local accounts ({id, name}); id 1 is the server owner."""
+        if self._accounts is None:
+            data = await self.request("GET", "/accounts")
+            self._accounts = [
+                {"id": int(a["id"]), "name": a.get("name")}
+                for a in data.get("Account", [])
+                if int(a.get("id", 0)) > 0  # 0 is the system account
+            ]
+        return self._accounts
+
+    async def devices(self) -> dict[str, dict]:
+        """Devices that ever played from this server, by id."""
+        if self._devices is None:
+            data = await self.request("GET", "/devices")
+            self._devices = {
+                str(d["id"]): {"name": d.get("name"), "platform": d.get("platform")}
+                for d in data.get("Device", [])
+            }
+        return self._devices
 
     async def playlist(self, playlist_id: str) -> dict:
         data = await self.request("GET", f"/playlists/{playlist_id}")
@@ -305,6 +394,12 @@ def item_summary(m: dict) -> dict:
     if kind == "track":
         out |= {
             "artist": m.get("originalTitle") or m.get("grandparentTitle"),
+            # artist_id is the album artist; name it when the credit differs
+            "album_artist": (
+                m.get("grandparentTitle")
+                if m.get("originalTitle") not in (None, m.get("grandparentTitle"))
+                else None
+            ),
             "album": m.get("parentTitle"),
             "album_id": _str(m.get("parentRatingKey")),
             "artist_id": _str(m.get("grandparentRatingKey")),
@@ -327,6 +422,12 @@ def item_summary(m: dict) -> dict:
             "smart": bool(m.get("smart")),
             "item_count": m.get("leafCount"),
             "duration_ms": m.get("duration"),
+        }
+    if kind in MUSIC_TYPES:
+        out |= {
+            "play_count": m.get("viewCount"),
+            "skip_count": m.get("skipCount"),
+            "last_played_at": m.get("lastViewedAt"),
         }
     if out["id"] is None:
         out["key"] = m.get("key")

@@ -54,6 +54,25 @@ def test_hub_is_stateless_and_logs_rejections(caplog):
     assert "POST /mcp/web -> 406: " in caplog.text
 
 
+def test_unknown_arguments_list_the_valid_ones():
+    """A model with an outdated tool list learns the real argument names."""
+    call = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "search_web",
+            "arguments": {"query": "x", "exclude_ids": ["1"]},
+        },
+    }
+    with TestClient(serve.build_app(["web"])) as client:
+        client.post("/mcp/web", json=INIT, headers=HEADERS)
+        resp = client.post("/mcp/web", json=call, headers=HEADERS)
+    assert '"isError":true' in resp.text
+    assert "unknown_arguments" in resp.text and "exclude_ids" in resp.text
+    assert "max_results" in resp.text  # a valid argument is listed
+
+
 def test_every_tool_declares_approval_hints():
     for name in serve.server_names():
         tools = asyncio.run(serve.load_server(name).get_tools())

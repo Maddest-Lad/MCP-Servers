@@ -8,7 +8,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import Response
 
-from src.plexamp import players
+from src.plexamp import players, stats
 from src.plexamp.auth import PlexOAuthProvider
 from src.plexamp.helpers import (
     MUSIC_TYPES,
@@ -516,6 +516,7 @@ async def music_move_playlist_item(
 ) -> dict[str, Any]:
     """Move an entry after another entry; omit after_playlist_item_id to move
     it to the top."""
+    await plex.playlist(id)  # audio playlists only
     known = await _playlist_item_ids(id)
     missing = [
         i
@@ -542,6 +543,114 @@ async def music_delete_playlist(id: str, confirm: bool = False) -> dict[str, Any
         )
     await plex.request("DELETE", f"/playlists/{id}")
     return {"deleted": item_summary(pl)}
+
+
+# ---------- History and stats ----------
+
+
+@mcp.tool(annotations=READ)
+async def music_list_accounts() -> dict[str, Any]:
+    """Accounts on this Plex server whose plays appear in history (you, plus
+    shared users). Pass an id or name as `account` to the history/stats tools."""
+    me = await stats.my_account_id(plex)
+    return {"accounts": [a | {"is_me": a["id"] == me} for a in await plex.accounts()]}
+
+
+@mcp.tool(annotations=READ)
+async def music_play_history(
+    period: str | None = "7d",
+    since: str | None = None,
+    until: str | None = None,
+    account: str | int | None = None,
+    id: str | None = None,
+    section_id: str | None = None,
+    start: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Music play history, newest first (Plex's Play History): each play has
+    played_at, the track (artist = album artist, with ids), device and platform.
+
+    id: an artist, album or track id to list only its plays.
+    period: "7d", "4w", "6m", "1y" (relative to now), "2026", "2026-11",
+    "2026-12-02" (that whole year/month/day) or "all"; or give since (inclusive)
+    and/or until (exclusive) as ISO dates instead. Times are local.
+    account: id or name from music_list_accounts, "all", or omit for yourself.
+    """
+    if since or until:
+        period = None
+    rng = stats.parse_range(period, since, until)
+    section = await plex.resolve_section(section_id)
+    account_id = await stats.resolve_account(plex, account)
+    limit = clamp(limit)
+    data, devices = await asyncio.gather(
+        plex.request(
+            "GET",
+            stats.HISTORY_PATH,
+            stats.history_params(section, account_id, rng, id),
+            start=start,
+            size=limit,
+        ),
+        plex.devices(),
+    )
+    names = None
+    if account_id is None:
+        names = {a["id"]: a["name"] for a in await plex.accounts()}
+    items = [stats.play_view(p, devices, names) for p in data.get("Metadata", [])]
+    return {"range": stats.range_view(rng)} | page(items, data, start, limit)
+
+
+@mcp.tool(annotations=READ)
+async def music_listening_stats(
+    period: str | None = "30d",
+    since: str | None = None,
+    until: str | None = None,
+    account: str | int | None = None,
+    section_id: str | None = None,
+    top: int = 10,
+    include_new_artists: bool = True,
+    exclude: list[str] | None = None,
+    exclude_playlists: list[str] | None = None,
+) -> dict[str, Any]:
+    """A "Wrapped"-style listening report for a time range, in one call.
+
+    Returns totals (plays, listening_minutes measured by Plex from daily stats,
+    estimated_minutes from track durations, unique tracks/albums/artists,
+    active days), top tracks/albums/artists (album artists, with ids) and
+    genres, plays by hour (0-23), weekday and month, the peak day, the longest
+    daily streak, devices, the first and last play, and new_artists: top
+    artists never played before the range. E.g. period="2026" for a year.
+    Large ranges can take a while the first time (metadata is then cached).
+
+    exclude: artist, album or track ids whose plays are left out of everything
+    (e.g. sleep music). exclude_playlists: playlist ids or exact titles whose
+    tracks are left out. The report's `excluded` block says what was removed;
+    listening_minutes then subtracts the removed plays' estimated minutes.
+    E.g. period="1y", exclude=["118300"], exclude_playlists=["Relaxing Sleep"].
+    top: entries per top list (max 100). section_id: omit for all music libraries.
+    period: "7d", "4w", "6m", "1y" (relative to now), "2026", "2026-11",
+    "2026-12-02" (that whole year/month/day) or "all"; or give since (inclusive)
+    and/or until (exclusive) as ISO dates instead. Times are local.
+    account: id or name from music_list_accounts, "all", or omit for yourself.
+    """
+    if since or until:
+        period = None
+    rng = stats.parse_range(period, since, until)
+    sections = (
+        [await plex.resolve_section(section_id)]
+        if section_id
+        else await plex.section_ids()
+    )
+    account_id = await stats.resolve_account(plex, account)
+    return await stats.listening_report(
+        plex,
+        sections,
+        account_id,
+        rng,
+        top,
+        include_new_artists,
+        exclude,
+        exclude_playlists,
+    )
 
 
 # ---------- Queue and players ----------
