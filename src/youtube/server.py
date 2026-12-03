@@ -8,7 +8,6 @@ from fastmcp import FastMCP
 from yt_dlp.utils import DownloadError
 
 from src.youtube.helpers import (
-    NULL_LOGGER,
     apply_flac_metadata,
     basic_meta,
     cleanup_files,
@@ -16,12 +15,10 @@ from src.youtube.helpers import (
     ensure_png_cover,
     find_cover_for,
     pick_final_path_from_result,
-    silence_stdio,
     to_thread,
 )
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
 
 mcp = FastMCP("youtube")
 
@@ -130,14 +127,14 @@ async def get_info(
         "extract_flat": False,
         "noprogress": True,
         "cookiefile": cookiefile,
+        "logger": logger,
         # Try multiple player clients (can help with some age-gated/region quirks)
         "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
     }
 
     def extract():
-        with silence_stdio():
-            with yt_dlp.YoutubeDL({**opts, "logger": NULL_LOGGER}) as ydl:  # type: ignore
-                return ydl.extract_info(url, download=False)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
 
     info = await to_thread(extract)
     out: dict[str, Any] = {"url": url, "metadata": basic_meta(info)}
@@ -176,15 +173,15 @@ async def download_audio_flac(
         "writethumbnail": bool(embed_thumbnail),
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}],
         "cookiefile": cookiefile,
+        "logger": logger,
         # Helps with some edge cases
         "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
     }
 
     # 1) Extract formats first (no download)
     def extract_info_only():
-        with silence_stdio():
-            with yt_dlp.YoutubeDL({**base_opts, "logger": NULL_LOGGER}) as ydl:  # type: ignore
-                return ydl.extract_info(url, download=False)
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            return ydl.extract_info(url, download=False)
 
     try:
         info = await to_thread(extract_info_only)
@@ -207,9 +204,8 @@ async def download_audio_flac(
 
     # 3) Download with the chosen format
     def do_download(fmt: str):
-        with silence_stdio():
-            with yt_dlp.YoutubeDL({**base_opts, "format": fmt, "logger": NULL_LOGGER}) as ydl:  # type: ignore
-                return ydl.extract_info(url, download=True)
+        with yt_dlp.YoutubeDL({**base_opts, "format": fmt}) as ydl:
+            return ydl.extract_info(url, download=True)
 
     result: dict[str, Any] | None = None
     last_err: Exception | None = None

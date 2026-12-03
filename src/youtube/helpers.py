@@ -1,51 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import os
-import sys
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
 
-# ---------- logging  ----------
 logger = logging.getLogger(__name__)
-logging.basicConfig(stream=sys.stderr, level=logging.INFO)
-
-
-class _NullLogger:
-    def debug(self, *a, **k):
-        pass
-
-    def info(self, *a, **k):
-        pass
-
-    def warning(self, *a, **k):
-        pass
-
-    def error(self, *a, **k):
-        pass
-
-
-NULL_LOGGER = _NullLogger()
-
-
-@contextlib.contextmanager
-def silence_stdio():
-    """
-    Redirect stdout to /dev/null and stderr to stderr (unchanged) so
-    nothing pollutes the MCP stdout transport.
-    """
-    devnull = open(os.devnull, "w")
-    try:
-        with contextlib.redirect_stdout(devnull):
-            # keep stderr as-is so logs are visible in host
-            yield
-    finally:
-        devnull.close()
-
 
 # ---------- filesystem / threading helpers ----------
 
