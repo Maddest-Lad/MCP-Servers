@@ -54,6 +54,15 @@ def test_hub_is_stateless_and_logs_rejections(caplog):
     assert "POST /mcp/web -> 406: " in caplog.text
 
 
+def test_event_stream_is_refused_so_shutdown_is_not_blocked():
+    """Stateless servers have nothing to push; a held-open GET stream would
+    make Ctrl+C wait forever."""
+    with TestClient(serve.build_app(["web"])) as client:
+        resp = client.get("/mcp/web", headers={"Accept": "text/event-stream"})
+        assert resp.status_code == 405 and "POST" in resp.headers["allow"]
+        assert client.post("/mcp/web", json=INIT, headers=HEADERS).status_code == 200
+
+
 def test_unknown_arguments_list_the_valid_ones():
     """A model with an outdated tool list learns the real argument names."""
     call = {

@@ -9,6 +9,9 @@ owns it (its `/mcp/<name>` endpoint, plus any root routes such as OAuth).
 
 Servers run stateless (no Mcp-Session-Id): a restart can't strand clients on a
 dead session, which the MCP SDK answers with a 400 that clients don't recover from.
+Stateless servers can't push notifications, so the optional GET event stream is
+refused with 405 (as the spec allows); otherwise clients hold it open forever and
+Ctrl+C waits on it.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ BASE_URL = f"http://{MCP_HOST}:{MCP_PORT}"
 
 SRC = Path(__file__).parent
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
+SHUTDOWN_GRACE = 3  # seconds in-flight requests get after Ctrl+C
 logger = logging.getLogger(__name__)
 
 
@@ -156,10 +160,20 @@ def build_app(names: list[str] | None = None) -> Starlette:
                 raise RuntimeError(f"Two servers both serve {route.path} ({name})")
             owners[route.path] = app
 
+    endpoints = {f"/mcp/{name}" for name in apps}
+    no_stream = PlainTextResponse(
+        "No event stream: this server is stateless",
+        status_code=405,
+        headers={"Allow": "POST, DELETE"},
+    )
+
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
-        app = owners.get(scope["path"].rstrip("/") or "/")
+        path = scope["path"].rstrip("/") or "/"
+        app = owners.get(path)
         if app is None:
             app = PlainTextResponse("Not Found", status_code=404)
+        elif scope.get("method") == "GET" and path in endpoints:
+            app = no_stream
         await app(scope, receive, log_errors(scope, send))
 
     @asynccontextmanager
@@ -203,7 +217,9 @@ def main() -> None:
     app = build_app()
     for name in server_names():
         logger.info("serving %s", server_url(name))
-    uvicorn.run(app, host=MCP_HOST, port=MCP_PORT)
+    uvicorn.run(
+        app, host=MCP_HOST, port=MCP_PORT, timeout_graceful_shutdown=SHUTDOWN_GRACE
+    )
 
 
 if __name__ == "__main__":
