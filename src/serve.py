@@ -24,6 +24,8 @@ from pathlib import Path
 
 import uvicorn
 from dotenv import load_dotenv
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Mount
@@ -104,11 +106,49 @@ def log_errors(scope: Scope, send: Send) -> Send:
     return wrapped
 
 
+class UnknownArguments(Middleware):
+    """Answer unknown tool arguments with the valid ones.
+
+    Clients cache tool lists, so after a server update a model may call a tool
+    with outdated or guessed argument names. A bare validation error doesn't
+    say what to use instead; this one does, and suggests refreshing.
+    """
+
+    def __init__(self, server):
+        self.server = server
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        tool = (await self.server.get_tools()).get(context.message.name)
+        if tool is not None:
+            valid = sorted(tool.parameters.get("properties", {}))
+            unknown = sorted(set(context.message.arguments or {}) - set(valid))
+            if unknown:
+                raise ToolError(
+                    json.dumps(
+                        {
+                            "code": "unknown_arguments",
+                            "message": f"{tool.name} has no argument "
+                            f"{', '.join(unknown)}. Use only the valid arguments; "
+                            "if they differ from your tool list, it is outdated "
+                            "(the server was updated): reconnect to refresh it.",
+                            "details": {"unknown": unknown, "valid": valid},
+                        }
+                    )
+                )
+        return await call_next(context)
+
+
+def with_middleware(server):
+    if not any(isinstance(m, UnknownArguments) for m in server.middleware):
+        server.add_middleware(UnknownArguments(server))
+    return server
+
+
 def build_app(names: list[str] | None = None) -> Starlette:
     apps: dict[str, Starlette] = {}
     owners: dict[str, ASGIApp] = {}
     for name in names or server_names():
-        app = apps[name] = load_server(name).http_app(
+        app = apps[name] = with_middleware(load_server(name)).http_app(
             path=f"/mcp/{name}", stateless_http=True
         )
         for route in app.routes:
