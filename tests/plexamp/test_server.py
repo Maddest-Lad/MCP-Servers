@@ -340,3 +340,82 @@ async def test_control_maps_to_companion_commands(fake):
     sent = fake.sent("GET", "/player/playback/setParameters")[0]
     assert sent.url.params["volume"] == "40" and sent.url.params["type"] == "music"
     await expect("unsupported", server.music_control_player.fn("amp1", "volume", 140))
+
+
+# ---------- Artwork ----------
+
+
+@pytest.fixture
+def art(fake):
+    for rk, item in {
+        "20": {"type": "album", "title": "LP", "thumb": "/art/20"},
+        "21": {"type": "track", "title": "Song", "parentThumb": "/art/20"},
+        "22": {"type": "artist", "title": "Nobody"},
+        "99": {"type": "movie", "title": "Heat", "librarySectionID": 3},
+    }.items():
+        fake.routes[("GET", f"/library/metadata/{rk}")] = mc(
+            Metadata=[{"ratingKey": rk, "librarySectionID": 1} | item]
+        )
+    fake.routes[("GET", "/playlists/7")] = mc(
+        Metadata=[
+            {
+                "ratingKey": "7",
+                "type": "playlist",
+                "title": "Sleep",
+                "playlistType": "audio",
+                "thumb": "/missing",  # no custom image: falls back to the mosaic
+                "composite": "/playlists/7/composite/1",
+            }
+        ]
+    )
+    fake.routes[("GET", "/playlists/8")] = mc(
+        Metadata=[{"ratingKey": "8", "type": "playlist", "playlistType": "video"}]
+    )
+
+    def transcode(request):
+        url = request.url.params["url"]
+        if url == "/missing":
+            return httpx.Response(404)
+        body = b"\xff\xd8" + url.encode()
+        return httpx.Response(200, content=body, headers={"content-type": "image/jpeg"})
+
+    fake.routes[("GET", "/photo/:/transcode")] = transcode
+    return fake
+
+
+async def test_artwork_returns_labelled_images(art):
+    result = await server.music_get_artwork.fn(
+        ids=["20", "21", "22", "99", "404"], playlist_ids=["7", "8"], size=5000
+    )
+    items = {i["id"]: i for i in result.structured_content["items"]}
+    assert items["20"]["mime"] == "image/jpeg" and items["21"]["bytes"] == 9
+    assert items["22"]["error"] == "no_artwork"
+    assert items["99"]["error"] == "not_music"
+    assert items["404"]["error"] == "not_found"
+    assert items["8"]["error"] == "not_music"
+    assert items["7"]["title"] == "Sleep"
+
+    kinds = [c.type for c in result.content]
+    assert kinds == ["text"] + ["text", "image"] * 3
+    labels = [c.text for c in result.content[1::2]]
+    assert labels == ["20: LP", "21: Song", "7: Sleep"]
+    assert json.loads(result.content[0].text) == result.structured_content
+
+    shots = art.sent("GET", "/photo/:/transcode")
+    assert {c.url.params["width"] for c in shots} == {"1000"}  # size is capped
+    assert {c.url.params["format"] for c in shots} == {"jpeg"}
+    assert "/playlists/7/composite/1" in [c.url.params["url"] for c in shots]
+    assert all("X-Plex-Token" not in str(c.url) for c in shots)
+
+
+async def test_artwork_as_data_uri(art):
+    result = await server.music_get_artwork.fn(ids=["20"], as_data_uri=True)
+    item = result.structured_content["items"][0]
+    assert item["data_uri"].startswith("data:image/jpeg;base64,/9g")
+    assert [c.type for c in result.content] == ["text"]  # no image blocks
+
+
+async def test_artwork_limit(art):
+    await expect(
+        "unsupported", server.music_get_artwork.fn(ids=[str(i) for i in range(21)])
+    )

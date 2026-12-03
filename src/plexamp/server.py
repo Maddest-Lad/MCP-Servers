@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.tools.tool import ToolResult
+from fastmcp.utilities.types import Image
+from mcp.types import TextContent
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -15,6 +19,7 @@ from src.plexamp.helpers import (
     TYPE_IDS,
     PlexClient,
     PlexError,
+    artwork,
     build_filters,
     clamp,
     create_queue,
@@ -236,6 +241,39 @@ async def music_get_hubs(
                 }
             )
     return {"hubs": hubs}
+
+
+@mcp.tool(annotations=READ, output_schema=None)  # returns images
+async def music_get_artwork(
+    ids: list[str] | None = None,
+    playlist_ids: list[str] | None = None,
+    size: int = 300,
+    as_data_uri: bool = False,
+) -> ToolResult:
+    """Cover art for albums, artists or tracks (ids) and audio playlists
+    (playlist_ids), resized to fit size x size pixels (32-1000), max 20 per call.
+
+    Returns the images for you to view. With as_data_uri=true each item has
+    `data_uri` (data:image/jpeg;base64,...) instead, to embed in HTML or an
+    artifact, which cannot reach the Plex server. Images are JPEG, ~10-25 KB
+    at 300px; use a small size (e.g. 150) when embedding many. Items without art, or
+    unknown ids, come back with an `error` instead.
+    """
+    results = await artwork(plex, ids or [], playlist_ids or [], size, as_data_uri)
+    images: list = []
+    for r in results:
+        image = r.pop("image", None)
+        if image is None:
+            continue
+        if as_data_uri:
+            r["data_uri"] = image
+        else:  # label each image so it can be matched to its item
+            label = TextContent(type="text", text=f"{r['id']}: {r.get('title')}")
+            fmt = r["mime"].split("/")[1]
+            images += [label, Image(data=image, format=fmt).to_image_content()]
+    summary = {"items": results}
+    text = TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))
+    return ToolResult(content=[text, *images], structured_content=summary)
 
 
 # ---------- Discover and play ----------

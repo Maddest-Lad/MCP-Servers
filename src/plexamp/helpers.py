@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import platform
@@ -146,31 +147,13 @@ class PlexClient:
         start: int | None = None,
         size: int | None = None,
         headers: dict[str, str] | None = None,
-        retry: bool = True,
     ) -> dict:
         """Return the response `MediaContainer` (or `{}` for empty bodies)."""
-        if self.base_url is None:
-            await self._connect()
         headers = dict(headers or {})
         if size is not None:  # PMS ignores Size unless Start is also sent
             headers["X-Plex-Container-Start"] = str(start or 0)
             headers["X-Plex-Container-Size"] = str(size)
-        try:
-            resp = await self._http.request(
-                method, path, params=_clean_params(params), headers=headers
-            )
-        except httpx.RequestError as e:
-            raise PlexError("pms_error", f"Cannot reach Plex at {self.base_url}: {e}")
-        if resp.status_code == 404:
-            raise PlexError("not_found", f"{method} {path} returned 404")
-        if resp.status_code == 401:
-            return await self._unauthorized(method, path, params, start, size, retry)
-        if resp.status_code >= 400:
-            raise PlexError(
-                "pms_error",
-                f"{method} {path} failed with HTTP {resp.status_code}",
-                body=resp.text[:300],
-            )
+        resp = await self._send(method, path, params, headers)
         if not resp.content.strip():
             return {}
         try:
@@ -181,17 +164,61 @@ class PlexClient:
             return {}
         return data.get("MediaContainer", data) if isinstance(data, dict) else {}
 
-    async def _unauthorized(self, method, path, params, start, size, retry) -> dict:
+    async def image(self, path: str, size: int) -> tuple[bytes, str]:
+        """A PMS image path (an item's `thumb`, a playlist `composite`)
+        resized to fit size x size; returns (bytes, mime type)."""
+        resp = await self._send(
+            "GET",
+            "/photo/:/transcode",
+            # Fit inside the box; force JPEG (PMS may send PNG labelled jpeg).
+            {"url": path, "width": size, "height": size, "format": "jpeg"},
+            {"Accept": "image/*"},
+        )
+        mime = resp.headers.get("content-type", "image/jpeg").split(";")[0]
+        if not mime.startswith("image/") or not resp.content:
+            raise PlexError("not_found", f"No image at {path}")
+        return resp.content, mime
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        params: Any,
+        headers: dict[str, str],
+        retry: bool = True,
+    ) -> httpx.Response:
+        if self.base_url is None:
+            await self._connect()
+        try:
+            resp = await self._http.request(
+                method, path, params=_clean_params(params), headers=headers
+            )
+        except httpx.RequestError as e:
+            raise PlexError("pms_error", f"Cannot reach Plex at {self.base_url}: {e}")
+        if resp.status_code == 404:
+            raise PlexError("not_found", f"{method} {path} returned 404")
+        if resp.status_code == 401:
+            self._unauthorized(retry)
+            return await self._send(method, path, params, headers, retry=False)
+        if resp.status_code >= 400:
+            raise PlexError(
+                "pms_error",
+                f"{method} {path} failed with HTTP {resp.status_code}",
+                body=resp.text[:300],
+            )
+        return resp
+
+    def _unauthorized(self, retry: bool) -> None:
+        """Rediscover the server once (its access token may have rotated);
+        on a second 401, sign out and ask the user to authenticate again."""
         if not self._from_store:
             raise PlexError("pms_error", "Plex rejected PLEX_TOKEN (401)")
         from src.plexamp import auth
 
-        if retry:  # the server's access token may have rotated: rediscover once
+        if retry:
             auth.forget_server()
             self.reset()
-            return await self.request(
-                method, path, params, start=start, size=size, retry=False
-            )
+            return
         auth.sign_out()
         self.reset()
         raise auth.auth_required()
@@ -474,6 +501,78 @@ def stations_in(obj: dict) -> list[dict]:
 
 def _str(v: Any) -> str | None:
     return None if v is None else str(v)
+
+
+# ---------- Artwork ----------
+
+MAX_ARTWORK = 20
+ARTWORK_SIZES = (32, 1000)
+# Image fields to try per type; a track without its own art shows its album's.
+ARTWORK_FIELDS = {
+    "track": ("thumb", "parentThumb", "grandparentThumb"),
+    "album": ("thumb",),
+    "artist": ("thumb", "art"),
+    "playlist": ("thumb", "composite"),  # custom image, else the 2x2 mosaic
+}
+
+
+async def artwork(
+    plex: PlexClient,
+    ids: list[str],
+    playlist_ids: list[str],
+    size: int,
+    as_data_uri: bool = False,
+) -> list[dict]:
+    """Fetch resized art for music items and audio playlists.
+
+    Returns one entry per requested id: {id, type, title, mime, bytes, image}
+    (image is raw bytes, or a data: URI with as_data_uri), or {id, error}.
+    """
+    if len(ids) + len(playlist_ids) > MAX_ARTWORK:
+        raise PlexError("unsupported", f"At most {MAX_ARTWORK} images per call")
+    size = max(ARTWORK_SIZES[0], min(ARTWORK_SIZES[1], int(size)))
+    found = await plex.metadata_many(ids) if ids else {}
+    allowed = set(await plex.section_ids())
+    targets: list[tuple[str, dict | None, str | None]] = []
+    for i in map(str, ids):
+        item = found.get(i)
+        section = str((item or {}).get("librarySectionID", ""))
+        if item is None:
+            targets.append((i, None, "not_found"))
+        elif item.get("type") not in MUSIC_TYPES or (
+            section and section not in allowed
+        ):
+            targets.append((i, item, "not_music"))
+        else:
+            targets.append((i, item, None))
+    for pid in map(str, playlist_ids):
+        try:
+            targets.append((pid, await plex.playlist(pid), None))
+        except PlexError as e:
+            targets.append((pid, None, e.code))
+
+    limit = asyncio.Semaphore(METADATA_CONCURRENCY)
+
+    async def fetch(item_id: str, item: dict | None, error: str | None) -> dict:
+        if error:
+            return {"id": item_id, "error": error}
+        out = {"id": item_id, "type": item.get("type"), "title": item.get("title")}
+        paths = [item[f] for f in ARTWORK_FIELDS.get(item["type"], ()) if item.get(f)]
+        async with limit:
+            for path in paths:
+                try:
+                    data, mime = await plex.image(path, size)
+                except PlexError as e:
+                    if e.code != "not_found":
+                        raise
+                    continue
+                image: bytes | str = data
+                if as_data_uri:
+                    image = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+                return out | {"mime": mime, "bytes": len(data), "image": image}
+        return out | {"error": "no_artwork"}
+
+    return list(await asyncio.gather(*(fetch(*t) for t in targets)))
 
 
 # ---------- Search / ambiguity ----------

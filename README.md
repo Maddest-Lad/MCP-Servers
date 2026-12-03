@@ -6,7 +6,7 @@ A collection of small [FastMCP](https://gofastmcp.com) servers. They all run fro
 |---|---|
 | `web` | Web search (DuckDuckGo), fetch pages as HTML/markdown, extract links, search within pages, raw HTTP requests |
 | `youtube` | Inspect videos with yt-dlp, download best audio as tagged FLAC (cover art embedded), set FLAC tags |
-| `plexamp` | Music-only Plex control: search, sonic similarity, stations, audio/smart playlists, play queues, Plexamp player control, play history and "Wrapped"-style listening stats. See [docs/plexamp-mcp-spec.md](docs/plexamp-mcp-spec.md) |
+| `plexamp` | Music-only Plex control: search, sonic similarity, stations, audio/smart playlists, play queues, Plexamp player control, play history and "Wrapped"-style listening stats, cover art. See [docs/plexamp-mcp-spec.md](docs/plexamp-mcp-spec.md) |
 
 ## Setup
 
