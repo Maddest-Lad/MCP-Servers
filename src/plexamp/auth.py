@@ -93,11 +93,34 @@ def sign_out() -> None:
     data = load()
     data.pop("plex", None)
     data.pop("server", None)
+    _advance_generation(data)
     save(data)
 
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _advance_generation(data: dict[str, Any]) -> None:
+    data["generation"] = secrets.token_urlsafe(16)
+    data.pop("mcp_tokens", None)
+
+
+def _generation(data: dict[str, Any]) -> str | None:
+    generation = data.get("generation")
+    if not generation:
+        return None
+    if PLEX_TOKEN:
+        return f"{generation}:{_hash(PLEX_TOKEN)}"
+    return generation if data.get("plex", {}).get("token") else None
+
+
+def _same_account(previous: dict, current: dict) -> bool:
+    if previous.get("account_id") and current.get("account_id"):
+        return previous["account_id"] == current["account_id"]
+    if previous.get("username") and current.get("username"):
+        return previous["username"].casefold() == current["username"].casefold()
+    return previous.get("token") == current["token"]
 
 
 # ---------- plex.tv ----------
@@ -148,9 +171,6 @@ async def discover_server(token: str) -> dict[str, Any]:
         resp = await http.get(
             f"{PLEX_CLIENTS}/api/v2/resources", params={"includeHttps": 1}
         )
-    if resp.status_code == 401:
-        sign_out()
-        raise auth_required()
     resp.raise_for_status()
     servers = [
         r for r in resp.json() if "server" in (r.get("provides") or "").split(",")
@@ -202,15 +222,38 @@ async def resolve() -> tuple[str, str, bool]:
         raise auth_required()
     if PLEX_URL:
         return PLEX_URL, token, PLEX_TOKEN is None
-    server = data.get("server")
+    credential = _hash(PLEX_TOKEN) if PLEX_TOKEN else None
+    server = _cached_server(data, credential)
     if not server:
-        server = data["server"] = await discover_server(token)
-        save(data)
+        try:
+            discovered = await discover_server(token)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 401:
+                raise
+            if PLEX_TOKEN:
+                raise PlexError("pms_error", "Plex rejected PLEX_TOKEN (401)") from exc
+            if _sign_in_matches(data, load(), token):
+                sign_out()
+            raise auth_required() from exc
+        latest = load()
+        if not _sign_in_matches(data, latest, token):
+            raise auth_required()
+        server = _cached_server(latest, credential)
+        if not server:
+            server = latest["server"] = discovered | {"credential": credential}
+            save(latest)
     return server["url"], server["access_token"], PLEX_TOKEN is None
 
 
-def signed_in() -> bool:
-    return bool(PLEX_TOKEN or load().get("plex", {}).get("token"))
+def _sign_in_matches(before: dict, after: dict, token: str) -> bool:
+    return before.get("generation") == after.get("generation") and token == (
+        PLEX_TOKEN or after.get("plex", {}).get("token")
+    )
+
+
+def _cached_server(data: dict, credential: str | None) -> dict | None:
+    server = data.get("server")
+    return server if server and server.get("credential") == credential else None
 
 
 # ---------- MCP OAuth provider ----------
@@ -227,7 +270,7 @@ class PlexOAuthProvider(OAuthProvider):
         )
         self.callback_url = f"{base_url.rstrip('/')}/plex/callback"
         self._pending: dict[str, dict[str, Any]] = {}
-        self._codes: dict[str, AuthorizationCode] = {}
+        self._codes: dict[str, tuple[AuthorizationCode, str]] = {}
 
     # Clients (dynamic registration), persisted so restarts keep working.
 
@@ -247,6 +290,7 @@ class PlexOAuthProvider(OAuthProvider):
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
+        generation = load().get("generation")
         try:
             pin = await start_pin()
         except httpx.HTTPError as e:
@@ -256,6 +300,7 @@ class PlexOAuthProvider(OAuthProvider):
             "pin": pin,
             "client_id": client.client_id,
             "params": params,
+            "generation": generation,
             "expires_at": time.time() + PIN_TTL,
         }
         return approval_url(pin["code"], f"{self.callback_url}?txn={txn}")
@@ -271,21 +316,35 @@ class PlexOAuthProvider(OAuthProvider):
             await asyncio.sleep(1)
         user = await account(token) or {}
         data = load()
-        data["plex"] = {"token": token, "username": user.get("username")}
+        if data.get("generation") != pending["generation"]:
+            return _page("Plex sign-in changed. Start again from your MCP client.")
+        identity = {"token": token, "username": user.get("username")}
+        if account_id := user.get("uuid") or user.get("id"):
+            identity["account_id"] = str(account_id)
+        if not data.get("generation") or not _same_account(
+            data.get("plex", {}), identity
+        ):
+            _advance_generation(data)
+        data["plex"] = identity
         data.pop("server", None)
         save(data)
 
         params: AuthorizationParams = pending["params"]
+        generation = _generation(data)
+        assert generation is not None
         code = secrets.token_urlsafe(32)
-        self._codes[code] = AuthorizationCode(
-            code=code,
-            scopes=params.scopes or [],
-            expires_at=time.time() + CODE_TTL,
-            client_id=pending["client_id"],
-            code_challenge=params.code_challenge,
-            redirect_uri=params.redirect_uri,
-            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-            resource=params.resource,
+        self._codes[code] = (
+            AuthorizationCode(
+                code=code,
+                scopes=params.scopes or [],
+                expires_at=time.time() + CODE_TTL,
+                client_id=pending["client_id"],
+                code_challenge=params.code_challenge,
+                redirect_uri=params.redirect_uri,
+                redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+                resource=params.resource,
+            ),
+            generation,
         )
         return RedirectResponse(
             construct_redirect_uri(
@@ -297,34 +356,46 @@ class PlexOAuthProvider(OAuthProvider):
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
-        code = self._codes.get(authorization_code)
-        if (
-            code
-            and code.client_id == client.client_id
-            and code.expires_at > time.time()
-        ):
-            return code
+        return self._get_code(client.client_id, authorization_code, load())
+
+    def _get_code(
+        self, client_id: str, value: str, data: dict
+    ) -> AuthorizationCode | None:
+        entry = self._codes.get(value)
+        if entry:
+            code, generation = entry
+            if (
+                generation == _generation(data)
+                and code.client_id == client_id
+                and code.expires_at > time.time()
+            ):
+                return code
         return None
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        if self._codes.pop(authorization_code.code, None) is None:
-            raise TokenError("invalid_grant", "Authorization code already used")
-        return self._issue(client.client_id, authorization_code.scopes)
+        data = load()
+        code = self._get_code(client.client_id, authorization_code.code, data)
+        if code is None:
+            raise TokenError("invalid_grant", "Authorization code is no longer valid")
+        result = self._issue(data, client.client_id, code.scopes)
+        self._codes.pop(code.code)
+        return result
 
     # Tokens: opaque, stored as hashes, valid only while Plex sign-in exists.
 
-    def _issue(self, client_id: str, scopes: list[str]) -> OAuthToken:
+    def _issue(self, data: dict, client_id: str, scopes: list[str]) -> OAuthToken:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = int(time.time())
-        data = load()
+        generation = _generation(data)
         tokens = {
             h: rec
             for h, rec in data.get("mcp_tokens", {}).items()
-            if rec["expires_at"] is None or rec["expires_at"] > now
+            if rec.get("generation") == generation
+            and (rec["expires_at"] is None or rec["expires_at"] > now)
         }
-        common = {"client_id": client_id, "scopes": scopes}
+        common = {"client_id": client_id, "scopes": scopes, "generation": generation}
         tokens[_hash(access)] = common | {
             "kind": "access",
             "expires_at": now + ACCESS_TTL,
@@ -345,16 +416,23 @@ class PlexOAuthProvider(OAuthProvider):
             scope=" ".join(scopes) or None,
         )
 
-    def _lookup(self, token: str, kind: str) -> dict[str, Any] | None:
-        rec = load().get("mcp_tokens", {}).get(_hash(token))
-        if not rec or rec["kind"] != kind or not signed_in():
+    @staticmethod
+    def _lookup(data: dict, token: str, kind: str) -> dict[str, Any] | None:
+        generation = _generation(data)
+        rec = data.get("mcp_tokens", {}).get(_hash(token))
+        if (
+            not generation
+            or not rec
+            or rec["kind"] != kind
+            or rec.get("generation") != generation
+        ):
             return None
         if rec["expires_at"] is not None and rec["expires_at"] <= time.time():
             return None
         return rec
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        rec = self._lookup(token, "access")
+        rec = self._lookup(load(), token, "access")
         return rec and AccessToken(
             token=token,
             client_id=rec["client_id"],
@@ -365,7 +443,7 @@ class PlexOAuthProvider(OAuthProvider):
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
-        rec = self._lookup(refresh_token, "refresh")
+        rec = self._lookup(load(), refresh_token, "refresh")
         if not rec or rec["client_id"] != client.client_id:
             return None
         return RefreshToken(
@@ -378,21 +456,27 @@ class PlexOAuthProvider(OAuthProvider):
         refresh_token: RefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        if not set(scopes) <= set(refresh_token.scopes):
+        data = load()
+        rec = self._lookup(data, refresh_token.token, "refresh")
+        if not rec or rec["client_id"] != client.client_id:
+            raise TokenError("invalid_grant", "Refresh token is no longer valid")
+        if not set(scopes) <= set(rec["scopes"]):
             raise TokenError("invalid_scope", "Scopes exceed the original grant")
-        self._revoke(refresh_token.token)
-        return self._issue(client.client_id, scopes or refresh_token.scopes)
+        self._remove_pair(data, refresh_token.token)
+        return self._issue(data, client.client_id, scopes or rec["scopes"])
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        self._revoke(token.token)
-
-    def _revoke(self, token: str) -> None:
         data = load()
+        if self._remove_pair(data, token.token):
+            save(data)
+
+    @staticmethod
+    def _remove_pair(data: dict, token: str) -> bool:
         tokens = data.get("mcp_tokens", {})
         rec = tokens.pop(_hash(token), None)
         if rec:
             tokens.pop(rec.get("pair"), None)
-            save(data)
+        return bool(rec)
 
 
 def _page(message: str) -> HTMLResponse:

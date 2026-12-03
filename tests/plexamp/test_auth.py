@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -109,9 +110,108 @@ async def test_full_sign_in_flow(plextv):
     rotated = await restarted.exchange_refresh_token(client, refresh, [])
     assert await restarted.verify_token(rotated.access_token)
     assert not await restarted.verify_token(tokens.access_token)
+    with pytest.raises(TokenError, match="no longer valid"):
+        await restarted.exchange_refresh_token(client, refresh, [])
 
     auth.sign_out()  # Plex sign-in gone -> MCP tokens rejected -> client re-auths
     assert not await restarted.verify_token(rotated.access_token)
+
+
+async def complete_sign_in(provider, url):
+    response = await provider.callback(callback_request(url))
+    assert response.status_code == 302
+    return parse_qs(urlparse(response.headers["location"]).query)["code"][0]
+
+
+async def test_switching_accounts_invalidates_grants_and_unused_codes(plextv):
+    provider = auth.PlexOAuthProvider("http://127.0.0.1:8765")
+    client, url = await signed_in_client(provider)
+    issued = await complete_sign_in(provider, url)
+    code = await provider.load_authorization_code(client, issued)
+    grant = await provider.exchange_authorization_code(client, code)
+    refresh = await provider.load_refresh_token(client, grant.refresh_token)
+    _, url = await signed_in_client(provider)
+    unused = await complete_sign_in(provider, url)
+    pending = await provider.load_authorization_code(client, unused)
+
+    plextv.routes[("plex.tv", "GET", "/api/v2/pins/1")] = {"authToken": "other-token"}
+    plextv.routes[("plex.tv", "GET", "/api/v2/user")] = {"username": "other"}
+    _, url = await signed_in_client(provider)
+    new = await complete_sign_in(provider, url)
+    assert await provider.load_authorization_code(client, new)
+    assert await provider.get_client(client.client_id)
+    assert not await provider.load_authorization_code(client, unused)
+    assert not await provider.verify_token(grant.access_token)
+    assert not await provider.load_refresh_token(client, grant.refresh_token)
+    with pytest.raises(TokenError, match="no longer valid"):
+        await provider.exchange_authorization_code(client, pending)
+    with pytest.raises(TokenError, match="no longer valid"):
+        await provider.exchange_refresh_token(client, refresh, [])
+
+
+async def test_legacy_grants_require_reauthorization(plextv):
+    provider = auth.PlexOAuthProvider("http://127.0.0.1:8765")
+    client, url = await signed_in_client(provider)
+    data = auth.load()
+    data["plex"] = {"token": "acct", "username": "sam"}
+    data["mcp_tokens"] = {
+        auth._hash("legacy"): {"kind": "refresh", "client_id": client.client_id}
+    }
+    auth.save(data)
+
+    assert await provider.get_client(client.client_id)
+    assert not await provider.load_refresh_token(client, "legacy")
+    issued = await complete_sign_in(provider, url)
+    code = await provider.load_authorization_code(client, issued)
+    grant = await provider.exchange_authorization_code(client, code)
+    assert await provider.verify_token(grant.access_token)
+    assert auth.load()["plex"]["token"] == "acct"
+
+
+async def test_environment_token_change_invalidates_grants(plextv, monkeypatch):
+    monkeypatch.setattr(auth, "PLEX_TOKEN", "env-token")
+    monkeypatch.setattr(auth, "PLEX_URL", "http://pms:32400")
+    provider = auth.PlexOAuthProvider("http://127.0.0.1:8765")
+    client, url = await signed_in_client(provider)
+    issued = await complete_sign_in(provider, url)
+    code = await provider.load_authorization_code(client, issued)
+    grant = await provider.exchange_authorization_code(client, code)
+    assert await provider.verify_token(grant.access_token)
+
+    monkeypatch.setattr(auth, "PLEX_TOKEN", "other-env-token")
+    assert not await provider.verify_token(grant.access_token)
+    assert await auth.resolve() == ("http://pms:32400", "other-env-token", False)
+
+
+async def test_discovery_does_not_restore_a_stale_store(plextv, monkeypatch):
+    auth.save({"plex": {"token": "acct", "username": "sam"}})
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def discover(token):
+        assert token == "acct"
+        started.set()
+        await resume.wait()
+        return {"url": "http://pms:32400", "access_token": "srv"}
+
+    monkeypatch.setattr(auth, "discover_server", discover)
+    task = asyncio.create_task(auth.resolve())
+    await started.wait()
+    provider = auth.PlexOAuthProvider("http://127.0.0.1:8765")
+    client, _ = await signed_in_client(provider)
+    resume.set()
+    assert await task == ("http://pms:32400", "srv", True)
+    assert await provider.get_client(client.client_id)
+
+    auth.forget_server()
+    started.clear()
+    resume.clear()
+    task = asyncio.create_task(auth.resolve())
+    await started.wait()
+    auth.sign_out()
+    resume.set()
+    with pytest.raises(PlexError, match="auth_required"):
+        await task
+    assert "plex" not in auth.load() and "server" not in auth.load()
 
 
 async def test_callback_rejects_unknown_or_unapproved(plextv):
