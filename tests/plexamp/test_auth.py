@@ -285,6 +285,61 @@ async def test_env_override_and_missing_credentials(plextv, monkeypatch):
     assert await auth.resolve() == ("http://pms:32400", "envtok", False)
 
 
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+async def test_stale_discovered_address_recovers_without_replaying_writes(
+    plextv, monkeypatch, method
+):
+    auth.save(
+        {
+            "plex": {"token": "acct"},
+            "server": {"url": "http://old-pms:32400", "access_token": "old-token"},
+        }
+    )
+    discover_calls = []
+
+    async def discover(token):
+        discover_calls.append(token)
+        return {"url": "http://new-pms:32400", "access_token": "new-token"}
+
+    seen = []
+
+    def handle(request):
+        seen.append((request.method, request.url.host, request.headers["x-plex-token"]))
+        if request.url.host == "old-pms":
+            raise httpx.ConnectError("old address is gone", request=request)
+        return httpx.Response(200, json={"MediaContainer": {"ok": True}})
+
+    monkeypatch.setattr(auth, "discover_server", discover)
+    plex = PlexClient(transport=httpx.MockTransport(handle))
+    if method == "PUT":
+        with pytest.raises(PlexError, match="Cannot reach Plex"):
+            await plex.request(method, "/playQueues/1")
+        assert seen == [("PUT", "old-pms", "old-token")]
+        assert "server" not in auth.load() and not discover_calls
+        assert await plex.request("GET", "/identity") == {"ok": True}
+    else:
+        assert await plex.request(method, "/identity") == {"ok": True}
+    assert seen == [(method, "old-pms", "old-token"), ("GET", "new-pms", "new-token")]
+    assert discover_calls == ["acct"]
+    assert auth.load()["server"]["url"] == "http://new-pms:32400"
+
+
+async def test_unreachable_explicit_address_does_not_discover(plextv, monkeypatch):
+    monkeypatch.setattr(auth, "PLEX_URL", "http://pms:32400")
+    monkeypatch.setattr(auth, "PLEX_TOKEN", "envtok")
+    requests = []
+
+    def handle(request):
+        requests.append(str(request.url))
+        raise httpx.ConnectError("unreachable", request=request)
+
+    plex = PlexClient(transport=httpx.MockTransport(handle))
+    with pytest.raises(PlexError, match="Cannot reach Plex"):
+        await plex.request("GET", "/identity")
+    assert requests == ["http://pms:32400/identity"]
+    assert plex.base_url == "http://pms:32400"
+
+
 async def test_revoked_token_signs_out(plextv):
     auth.save(
         {

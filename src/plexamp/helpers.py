@@ -112,15 +112,25 @@ class PlexClient:
     ):
         self.transport = transport  # shared with player requests (tests)
         self._http = httpx.AsyncClient(timeout=PLEX_TIMEOUT, transport=transport)
-        self._from_store = False
+        self._connect_lock = asyncio.Lock()
+        self._connection_version = 0
         self._use(base_url, token)
 
-    def _use(self, base_url: str | None, token: str | None) -> None:
+    def _use(
+        self,
+        base_url: str | None,
+        token: str | None,
+        *,
+        from_store: bool = False,
+        discovered: bool = False,
+    ) -> None:
         """Point the client at a server; None means resolve on first request."""
+        self._connection_version += 1
+        self._from_store = from_store
+        self._discovered = discovered
         self.base_url, self.token = base_url, token
         self._http.headers = plex_headers(token)
-        if base_url:
-            self._http.base_url = base_url
+        self._http.base_url = base_url or ""
         self._machine_id: str | None = None
         self._sections: list[dict] | None = None
         self._meta: dict[tuple[str, str], dict] = {}
@@ -135,8 +145,20 @@ class PlexClient:
     async def _connect(self) -> None:
         from src.plexamp import auth  # auth imports this module
 
-        url, token, self._from_store = await auth.resolve()
-        self._use(url, token)
+        async with self._connect_lock:
+            if self.base_url is None:
+                url, token, from_store = await auth.resolve()
+                self._use(
+                    url, token, from_store=from_store, discovered=auth.PLEX_URL is None
+                )
+
+    def _forget_connection(self) -> None:
+        from src.plexamp import auth
+
+        if self._discovered:
+            assert self.base_url is not None and self.token is not None
+            auth.forget_server((self.base_url, self.token))
+        self.reset()
 
     async def request(
         self,
@@ -189,16 +211,32 @@ class PlexClient:
     ) -> httpx.Response:
         if self.base_url is None:
             await self._connect()
+        version, url = self._connection_version, self.base_url
+        can_retry = retry and method.upper() in {"GET", "HEAD"}
         try:
             resp = await self._http.request(
                 method, path, params=_clean_params(params), headers=headers
             )
+        except (
+            httpx.NetworkError,
+            httpx.ConnectTimeout,
+            httpx.ReadTimeout,
+            httpx.WriteTimeout,
+            httpx.RemoteProtocolError,
+        ) as e:
+            if version == self._connection_version and self._discovered:
+                self._forget_connection()
+                if can_retry:
+                    return await self._send(method, path, params, headers, retry=False)
+            raise PlexError("pms_error", f"Cannot reach Plex at {url}: {e}") from e
         except httpx.RequestError as e:
-            raise PlexError("pms_error", f"Cannot reach Plex at {self.base_url}: {e}")
+            raise PlexError("pms_error", f"Cannot reach Plex at {url}: {e}") from e
+        if version != self._connection_version:
+            raise PlexError("pms_error", "Plex connection changed during the request")
         if resp.status_code == 404:
             raise PlexError("not_found", f"{method} {path} returned 404")
         if resp.status_code == 401:
-            self._unauthorized(retry)
+            self._unauthorized(retry, can_retry)
             return await self._send(method, path, params, headers, retry=False)
         if resp.status_code >= 400:
             raise PlexError(
@@ -208,17 +246,18 @@ class PlexClient:
             )
         return resp
 
-    def _unauthorized(self, retry: bool) -> None:
+    def _unauthorized(self, first_attempt: bool, can_retry: bool) -> None:
         """Rediscover the server once (its access token may have rotated);
         on a second 401, sign out and ask the user to authenticate again."""
         if not self._from_store:
             raise PlexError("pms_error", "Plex rejected PLEX_TOKEN (401)")
         from src.plexamp import auth
 
-        if retry:
-            auth.forget_server()
-            self.reset()
-            return
+        if first_attempt:
+            self._forget_connection()
+            if can_retry:
+                return
+            raise PlexError("pms_error", "Plex rejected the write (401)")
         auth.sign_out()
         self.reset()
         raise auth.auth_required()

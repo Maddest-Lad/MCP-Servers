@@ -83,9 +83,13 @@ def save(data: dict[str, Any]) -> None:
     tmp.replace(AUTH_FILE)
 
 
-def forget_server() -> None:
+def forget_server(expected: tuple[str, str] | None = None) -> None:
     data = load()
-    if data.pop("server", None) is not None:
+    server = data.get("server")
+    if server and (
+        expected is None or (server["url"], server["access_token"]) == expected
+    ):
+        del data["server"]
         save(data)
 
 
@@ -229,12 +233,19 @@ async def resolve() -> tuple[str, str, bool]:
             discovered = await discover_server(token)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 401:
-                raise
+                raise PlexError(
+                    "pms_error",
+                    f"Plex discovery failed with HTTP {exc.response.status_code}",
+                ) from exc
             if PLEX_TOKEN:
                 raise PlexError("pms_error", "Plex rejected PLEX_TOKEN (401)") from exc
             if _sign_in_matches(data, load(), token):
                 sign_out()
             raise auth_required() from exc
+        except httpx.RequestError as exc:
+            raise PlexError(
+                "pms_error", f"Could not reach Plex discovery: {exc}"
+            ) from exc
         latest = load()
         if not _sign_in_matches(data, latest, token):
             raise auth_required()
