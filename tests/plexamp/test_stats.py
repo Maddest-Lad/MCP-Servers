@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -11,6 +12,11 @@ import pytest
 from src.plexamp import auth, server, stats
 from src.plexamp.helpers import PlexError
 from tests.plexamp.conftest import mc, track
+
+
+@pytest.fixture(autouse=True)
+def use_system_timezone(monkeypatch):
+    monkeypatch.setattr(stats, "REPORT_TIMEZONE", None)
 
 
 def ts(*args) -> int:
@@ -162,10 +168,26 @@ def test_parse_range_edges():
         lambda: stats.parse_range("yesterday"),
         lambda: stats.parse_range(None, since="2026-02-01", until="2026-01-01"),
         lambda: stats.parse_range(None, since="soon"),
+        lambda: stats.parse_range("2026-02-30"),
     ):
         with pytest.raises(PlexError) as err:
             bad()
         assert err.value.code == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("day", "next_day", "hours"),
+    [
+        ("2026-03-08", "2026-03-09T00:00:00-07:00", 23),
+        ("2026-11-01", "2026-11-02T00:00:00-08:00", 25),
+    ],
+)
+def test_calendar_day_ends_at_local_midnight(monkeypatch, day, next_day, hours):
+    monkeypatch.setattr(stats, "REPORT_TIMEZONE", ZoneInfo("America/Los_Angeles"))
+    rng = stats.parse_range(day)
+    assert stats.range_view(rng)["until"] == next_day
+    assert rng["until"] - rng["since"] == hours * 3600
+    assert stats._days_in(rng, []) == 1
 
 
 # ---------- History ----------
@@ -276,7 +298,10 @@ async def test_listening_stats_report(history):
         "Sat": 0,
         "Sun": 2,
     }
-    assert report["by_month"] == {"2026-03": {"plays": 7, "minutes": 15.0}}
+    assert report["by_month"] == {
+        "2026-03": {"plays": 7, "estimated_minutes": 16.0, "minutes": 15.0}
+    }
+    assert report["listening_minutes_unavailable_reason"] is None
     assert report["peak_day"] == {"date": "2026-03-03", "plays": 3}
     assert report["longest_streak"] == {
         "days": 3,
@@ -304,7 +329,7 @@ async def test_listening_stats_report(history):
 
 
 async def test_all_time_stats_skip_new_artists(history):
-    report = await server.music_listening_stats.fn(period="all")
+    report = await server.music_listening_stats.fn(until="2026-04-01")
     assert report["new_artists"] is None
     assert not [
         c
@@ -312,6 +337,39 @@ async def test_all_time_stats_skip_new_artists(history):
         if "metadataItemID" in c.url.params
     ]
     assert report["totals"]["listening_minutes"] == 15.2  # all account-1 track rows
+
+
+async def test_selected_empty_library_excludes_server_wide_minutes(history):
+    report = await server.music_listening_stats.fn(period="2026-03", section_id="2")
+    assert report["totals"]["plays"] == 0
+    assert report["totals"]["estimated_minutes"] == 0
+    assert report["totals"]["listening_minutes"] is None
+    assert report["listening_minutes_unavailable_reason"] == "library_filter"
+    assert not history.sent("GET", "/statistics/media")
+
+
+async def test_partial_days_report_estimates_at_both_levels(history):
+    report = await server.music_listening_stats.fn(
+        since="2026-03-01T08:00", until="2026-03-05T13:00"
+    )
+    assert report["totals"]["listening_minutes"] is None
+    assert report["listening_minutes_unavailable_reason"] == "partial_day"
+    assert report["by_month"]["2026-03"] == {
+        "plays": 7, "estimated_minutes": 16.0, "minutes": None
+    }
+    assert not history.sent("GET", "/statistics/media")
+
+
+async def test_server_buckets_must_align_with_report_days(history):
+    history.routes[("GET", "/statistics/media")] = mc(
+        totalSize=1,
+        StatisticsMedia=[
+            {"accountID": 1, "metadataType": 10, "at": ts(2026, 3, 1, 5), "duration": 600},
+        ],
+    )
+    report = await server.music_listening_stats.fn(period="2026-03")
+    assert report["totals"]["listening_minutes"] is None
+    assert report["listening_minutes_unavailable_reason"] == "daily_bucket_timezone"
 
 
 def test_deleted_items_are_grouped_by_title():
@@ -435,8 +493,11 @@ def playlists(history, monkeypatch):
 async def test_exclude_album_recomputes_everything(history):
     report = await server.music_listening_stats.fn(period="2026-03", exclude=["200"])
     assert report["totals"]["plays"] == 2
-    assert report["totals"]["listening_minutes"] == 0.0  # 15 measured - 16 excluded
-    assert report["by_month"]["2026-03"] == {"plays": 2, "minutes": 0.0}
+    assert report["totals"]["listening_minutes"] is None
+    assert report["listening_minutes_unavailable_reason"] == "exclusions"
+    assert report["by_month"]["2026-03"] == {
+        "plays": 2, "estimated_minutes": 0.0, "minutes": None
+    }
     assert [t["id"] for t in report["top_tracks"]] == ["3"]
     assert [a["id"] for a in report["top_artists"]] == ["101"]
     assert sum(report["by_hour"]) == 2 and report["by_weekday"]["Tue"] == 1
@@ -452,7 +513,8 @@ async def test_exclude_album_recomputes_everything(history):
 async def test_exclude_track_and_artist(history):
     report = await server.music_listening_stats.fn(period="2026-03", exclude=["2"])
     assert report["totals"]["plays"] == 6
-    assert report["totals"]["listening_minutes"] == 11.0  # 15 - one 4min play
+    assert report["totals"]["estimated_minutes"] == 12.0
+    assert report["totals"]["listening_minutes"] is None
     report = await server.music_listening_stats.fn(period="2026-03", exclude=["101"])
     assert [a["id"] for a in report["top_artists"]] == ["100"]
     assert report["excluded"]["plays"] == 2

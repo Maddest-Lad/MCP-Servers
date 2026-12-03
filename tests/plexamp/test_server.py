@@ -410,9 +410,11 @@ async def test_artwork_returns_labelled_images(art):
 
 async def test_artwork_as_data_uri(art):
     result = await server.music_get_artwork.fn(ids=["20"], as_data_uri=True)
-    item = result.structured_content["items"][0]
+    content, structured_content = result.to_mcp_result()
+    item = structured_content["items"][0]
     assert item["data_uri"].startswith("data:image/jpeg;base64,/9g")
-    assert [c.type for c in result.content] == ["text"]  # no image blocks
+    assert [c.type for c in content] == ["text"]  # no image blocks
+    assert item["data_uri"] not in content[0].text
 
 
 async def test_artwork_limit(art):

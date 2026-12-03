@@ -12,7 +12,7 @@ from mcp.types import TextContent
 from starlette.requests import Request
 from starlette.responses import Response
 
-from src.plexamp import players, stats
+from src.plexamp import helpers, players, stats
 from src.plexamp.auth import PlexOAuthProvider
 from src.plexamp.helpers import (
     MUSIC_TYPES,
@@ -253,16 +253,18 @@ async def music_get_artwork(
     """Cover art for albums, artists or tracks (ids) and audio playlists
     (playlist_ids), resized to fit size x size pixels (32-1000), max 20 per call.
 
-    Returns the images for you to view. With as_data_uri=true each item has
-    `data_uri` (data:image/jpeg;base64,...) instead, to embed in HTML or an
-    artifact, which cannot reach the Plex server. Images are JPEG, ~10-25 KB
+    Returns the images for you to view. With as_data_uri=true, read each item's
+    `data_uri` from structuredContent to embed the image outside Plex.
+    Images are JPEG, ~10-25 KB
     at 300px; use a small size (e.g. 150) when embedding many. Items without art, or
     unknown ids, come back with an `error` instead.
     """
     results = await artwork(plex, ids or [], playlist_ids or [], size, as_data_uri)
     images: list = []
+    text_items = []
     for r in results:
         image = r.pop("image", None)
+        text_items.append(r.copy())
         if image is None:
             continue
         if as_data_uri:
@@ -272,7 +274,10 @@ async def music_get_artwork(
             fmt = r["mime"].split("/")[1]
             images += [label, Image(data=image, format=fmt).to_image_content()]
     summary = {"items": results}
-    text = TextContent(type="text", text=json.dumps(summary, ensure_ascii=False))
+    text_summary: dict[str, Any] = {"items": text_items}
+    if as_data_uri:
+        text_summary["data_uri_location"] = "structuredContent.items[].data_uri"
+    text = TextContent(type="text", text=json.dumps(text_summary, ensure_ascii=False))
     return ToolResult(content=[text, *images], structured_content=summary)
 
 
@@ -651,8 +656,9 @@ async def music_listening_stats(
 ) -> dict[str, Any]:
     """A "Wrapped"-style listening report for a time range, in one call.
 
-    Returns totals (plays, listening_minutes measured by Plex from daily stats,
-    estimated_minutes from track durations, unique tracks/albums/artists,
+    Returns totals (plays, estimated_minutes from track durations,
+    listening_minutes from Plex daily stats when the scope and dates match,
+    unique tracks/albums/artists,
     active days), top tracks/albums/artists (album artists, with ids) and
     genres, plays by hour (0-23), weekday and month, the peak day, the longest
     daily streak, devices, the first and last play, and new_artists: top
@@ -661,8 +667,9 @@ async def music_listening_stats(
 
     exclude: artist, album or track ids whose plays are left out of everything
     (e.g. sleep music). exclude_playlists: playlist ids or exact titles whose
-    tracks are left out. The report's `excluded` block says what was removed;
-    listening_minutes then subtracts the removed plays' estimated minutes.
+    tracks are left out. The report's `excluded` block says what was removed.
+    For library filters, exclusions, or partial days, only track-duration
+    estimates are available. Monthly minutes follow the same rules.
     E.g. period="1y", exclude=["118300"], exclude_playlists=["Relaxing Sleep"].
     top: entries per top list (max 100). section_id: omit for all music libraries.
     period: "7d", "4w", "6m", "1y" (relative to now), "2026", "2026-11",
@@ -688,6 +695,7 @@ async def music_listening_stats(
         include_new_artists,
         exclude,
         exclude_playlists,
+        section_limited=bool(section_id or helpers.PLEX_MUSIC_SECTIONS),
     )
 
 

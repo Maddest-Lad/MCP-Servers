@@ -2,18 +2,20 @@
 
 History entries carry ids, titles, viewedAt, accountID and deviceID but no
 duration, so durations and genres come from batched metadata. Real playback
-time comes from /statistics/media daily buckets. Times are local to this
-machine. Artists are album artists (grandparent), so every artist has an id.
+time comes from /statistics/media daily buckets. Times use PLEX_TIMEZONE or
+the system timezone. Artists are album artists (grandparent).
 """
 
 from __future__ import annotations
 
 import asyncio
 import calendar
+import os
 import re
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from src.plexamp.helpers import PlexClient, PlexError
 
@@ -27,20 +29,32 @@ MAX_TOP = 100
 NEW_ARTIST_CANDIDATES = 50
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _RELATIVE = re.compile(r"^(\d+)\s*([dwmy])$")
+_TIMEZONE_NAME = os.getenv("PLEX_TIMEZONE", "").strip()
+REPORT_TIMEZONE = ZoneInfo(_TIMEZONE_NAME) if _TIMEZONE_NAME else None
 
 
 # ---------- Time ranges ----------
 
 
 def _local(dt: datetime) -> datetime:
-    """Attach this machine's timezone to naive datetimes."""
-    return dt.astimezone() if dt.tzinfo is None else dt
+    """Interpret naive values in the reporting timezone."""
+    if REPORT_TIMEZONE is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=REPORT_TIMEZONE)
+    return dt.astimezone(REPORT_TIMEZONE)
+
+
+def _at(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, timezone.utc).astimezone(REPORT_TIMEZONE)
+
+
+def _midnight(day: date) -> datetime:
+    return _local(datetime.combine(day, time.min))
 
 
 def _iso(ts: float | None) -> str | None:
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+    return _at(ts).isoformat(timespec="seconds")
 
 
 def _months_back(d: datetime, months: int) -> datetime:
@@ -83,39 +97,45 @@ def parse_range(
         )
     elif period == "all":
         start, label = None, "all time"
-    elif m := _RELATIVE.match(period.strip().lower()):
-        n, unit = int(m[1]), m[2]
-        if unit == "d":
-            start = now - timedelta(days=n)
-        elif unit == "w":
-            start = now - timedelta(weeks=n)
+    else:
+        try:
+            start, end, label = _period_bounds(period, now)
+        except (ValueError, OverflowError) as exc:
+            raise PlexError("unsupported", f"Invalid period '{period}'") from exc
+    start_ts = int(start.timestamp()) if start is not None else None
+    end_ts = int(end.timestamp())
+    if start_ts is not None and start_ts >= end_ts:
+        raise PlexError("unsupported", "The range is empty (since >= until)")
+    return {"since": start_ts, "until": end_ts, "label": label}
+
+
+def _period_bounds(period: str, now: datetime) -> tuple[datetime, datetime, str]:
+    if match := _RELATIVE.fullmatch(period.strip().lower()):
+        n, unit = int(match[1]), match[2]
+        if unit in {"d", "w"}:
+            days = n * (7 if unit == "w" else 1)
+            start = _local(now.replace(tzinfo=None) - timedelta(days=days))
         else:
             start = _months_back(now, n * (12 if unit == "y" else 1))
-        label = f"last {period}"
-    elif re.fullmatch(r"\d{4}", period):
-        start = _local(datetime(int(period), 1, 1))
-        end, label = _local(datetime(int(period) + 1, 1, 1)), period
-    elif re.fullmatch(r"\d{4}-\d{2}", period):
-        y, mo = map(int, period.split("-"))
-        start = _local(datetime(y, mo, 1))
-        end = _local(datetime(y + mo // 12, mo % 12 + 1, 1))
-        label = period
-    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", period):
-        start = _local(datetime.fromisoformat(period))
-        end, label = start + timedelta(days=1), period
-    else:
-        raise PlexError(
-            "unsupported",
-            f"Unknown period '{period}'",
-            examples=["7d", "4w", "6m", "1y", "2026", "2026-11", "2026-12-02", "all"],
+        return start, now, f"last {period}"
+    if re.fullmatch(r"\d{4}", period):
+        year = int(period)
+        return _midnight(date(year, 1, 1)), _midnight(date(year + 1, 1, 1)), period
+    if re.fullmatch(r"\d{4}-\d{2}", period):
+        year, month = map(int, period.split("-"))
+        return (
+            _midnight(date(year, month, 1)),
+            _midnight(date(year + month // 12, month % 12 + 1, 1)),
+            period,
         )
-    if start is not None and start >= end:
-        raise PlexError("unsupported", "The range is empty (since >= until)")
-    return {
-        "since": int(start.timestamp()) if start else None,
-        "until": int(end.timestamp()),
-        "label": label,
-    }
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", period):
+        day = date.fromisoformat(period)
+        return _midnight(day), _midnight(day + timedelta(days=1)), period
+    raise PlexError(
+        "unsupported",
+        f"Unknown period '{period}'",
+        examples=["7d", "4w", "6m", "1y", "2026", "2026-11", "2026-12-02", "all"],
+    )
 
 
 def range_view(rng: dict) -> dict:
@@ -233,9 +253,13 @@ def play_view(
 
 async def listening_seconds(
     plex: PlexClient, account_id: int | None, rng: dict
-) -> tuple[int, dict[str, int]]:
-    """Actual music playback seconds (total, per YYYY-MM) from daily stats."""
+) -> tuple[int, dict[str, int]] | None:
+    """Measured playback for whole days when Plex's buckets align with them."""
     total, by_month = 0, defaultdict(int)
+    since, until = rng["since"], rng["until"]
+    first_candidate = (
+        _at(since).date() - timedelta(days=1) if since is not None else None
+    )
     start = 0
     while True:
         data = await plex.request(
@@ -247,16 +271,23 @@ async def listening_seconds(
         )
         rows = data.get("StatisticsMedia", [])
         for r in rows:
-            at = int(r.get("at", 0))
             if (
-                r.get("metadataType") == TRACK_TYPE
-                and (account_id is None or r.get("accountID") == account_id)
-                and (rng["since"] is None or at >= rng["since"])
-                and at < rng["until"]
+                r.get("metadataType") != TRACK_TYPE
+                or (account_id is not None and r.get("accountID") != account_id)
+                or r.get("at") is None
             ):
+                continue
+            at = int(r["at"])
+            when = _at(at)
+            # A bucket starting just before the range can still overlap it.
+            if at >= until or (first_candidate and when.date() < first_candidate):
+                continue
+            if when.time() != time.min:
+                return None
+            if since is None or at >= since:
                 seconds = int(r.get("duration") or 0)
                 total += seconds
-                by_month[datetime.fromtimestamp(at).strftime("%Y-%m")] += seconds
+                by_month[when.strftime("%Y-%m")] += seconds
         start += len(rows)
         if not rows or start >= int(data.get("totalSize", 0) or 0):
             return total, dict(by_month)
@@ -395,6 +426,7 @@ def aggregate(
     device_plays: Counter[tuple] = Counter()  # by (name, platform)
     by_day: Counter[date] = Counter()
     by_month: Counter[str] = Counter()
+    month_ms: Counter[str] = Counter()
     by_hour = [0] * 24
     by_weekday = [0] * 7
     total_ms = missing = 0
@@ -451,9 +483,11 @@ def aggregate(
         name = device.get("name") or f"device {p.get('deviceID')}"
         device_plays[(name, device.get("platform"))] += 1
 
-        when = datetime.fromtimestamp(p.get("viewedAt", 0))
+        when = _at(p.get("viewedAt", 0))
+        month = when.strftime("%Y-%m")
         by_day[when.date()] += 1
-        by_month[when.strftime("%Y-%m")] += 1
+        by_month[month] += 1
+        month_ms[month] += ms
         by_hour[when.hour] += 1
         by_weekday[when.weekday()] += 1
 
@@ -474,7 +508,10 @@ def aggregate(
         "top_genres": [{"genre": g, "plays": n} for g, n in genres.most_common(top)],
         "by_hour": by_hour,
         "by_weekday": dict(zip(WEEKDAYS, by_weekday)),
-        "by_month": {m: {"plays": n} for m, n in sorted(by_month.items())},
+        "by_month": {
+            m: {"plays": n, "estimated_minutes": _minutes(month_ms[m])}
+            for m, n in sorted(by_month.items())
+        },
         "peak_day": peak and {"date": peak[0].isoformat(), "plays": peak[1]},
         "longest_streak": _longest_streak(sorted(by_day)),
         "devices": [
@@ -574,14 +611,20 @@ def exclude_plays(
     return kept, dropped
 
 
-def _estimated_ms(plays: list[dict], tracks: dict[str, dict]) -> tuple[int, Counter]:
-    """Total and per-YYYY-MM estimated duration of plays."""
-    total, by_month = 0, Counter()
-    for p, (rk, _, _) in zip(plays, play_keys(plays)):
-        ms = (tracks.get(rk) or {}).get("duration") or 0
-        total += ms
-        by_month[datetime.fromtimestamp(p.get("viewedAt", 0)).strftime("%Y-%m")] += ms
-    return total, by_month
+def _measurement_limit(
+    section_limited: bool, excluded_ids: set[str], rng: dict
+) -> str | None:
+    if section_limited:
+        return "library_filter"
+    if excluded_ids:
+        return "exclusions"
+    if any(
+        _at(ts).time() != time.min
+        for ts in (rng["since"], rng["until"])
+        if ts is not None
+    ):
+        return "partial_day"
+    return None
 
 
 async def listening_report(
@@ -593,16 +636,25 @@ async def listening_report(
     include_new_artists: bool = True,
     exclude: list[str] | None = None,
     exclude_playlists: list[str] | None = None,
+    *,
+    section_limited: bool = False,
 ) -> dict[str, Any]:
     excluded_ids = {str(i) for i in exclude or []}
     playlists: list[dict] = []
     if exclude_playlists:
         playlist_ids, playlists = await playlist_track_ids(plex, exclude_playlists)
         excluded_ids |= playlist_ids
-    plays, devices, (seconds, month_seconds) = await asyncio.gather(
+    unavailable = _measurement_limit(section_limited, excluded_ids, rng)
+
+    async def measure():
+        if unavailable is None:
+            return await listening_seconds(plex, account_id, rng)
+        return None
+
+    plays, devices, measured = await asyncio.gather(
         fetch_history(plex, section_ids, account_id, rng),
         plex.devices(),
-        listening_seconds(plex, account_id, rng),
+        measure(),
     )
     tracks = await plex.metadata_many(
         (p["ratingKey"] for p in plays if p.get("ratingKey")), cache=True
@@ -625,17 +677,24 @@ async def listening_report(
         )
         report["new_artists"] = [a for a in candidates if a["id"] not in old][:top]
 
-    # Plex measures playback per day, not per item: take excluded plays out
-    # using their estimated (track duration) minutes.
-    dropped_ms, dropped_by_month = _estimated_ms(dropped, tracks)
-    report["totals"]["listening_minutes"] = round(
-        max(0, seconds * 1000 - dropped_ms) / 60000, 1
+    dropped_ms = sum(
+        (tracks.get(rk) or {}).get("duration") or 0 for rk, _, _ in play_keys(dropped)
+    )
+    if measured is None and unavailable is None:
+        unavailable = "daily_bucket_timezone"
+    report["listening_minutes_unavailable_reason"] = unavailable
+    report["totals"]["listening_minutes"] = (
+        round(measured[0] / 60, 1) if measured is not None else None
     )
     report["totals"]["days"] = _days_in(rng, all_plays)
-    for month, secs in month_seconds.items():
-        ms = max(0, secs * 1000 - dropped_by_month.get(month, 0))
-        report["by_month"].setdefault(month, {"plays": 0})["minutes"] = round(
-            ms / 60000, 1
+    by_month = report["by_month"]
+    month_seconds = measured[1] if measured is not None else {}
+    for month in by_month.keys() | month_seconds.keys():
+        data = by_month.setdefault(month, {"plays": 0, "estimated_minutes": 0.0})
+        data["minutes"] = (
+            round(month_seconds.get(month, 0) / 60, 1)
+            if measured is not None
+            else None
         )
     report["by_month"] = dict(sorted(report["by_month"].items()))
     report["excluded"] = (
@@ -655,4 +714,4 @@ def _days_in(rng: dict, plays: list[dict]) -> int:
     since = rng["since"]
     if since is None:
         since = plays[-1]["viewedAt"] if plays else rng["until"]
-    return max(1, -(-(rng["until"] - since) // 86400))
+    return max(1, (_at(rng["until"] - 1).date() - _at(since).date()).days + 1)
